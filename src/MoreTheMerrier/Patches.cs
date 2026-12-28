@@ -5,59 +5,36 @@ public static class Patches
 {
     private const string MultiplayerCount = "MultiplayerCount";
 
-    private static void SaveCount(int count)
-    {
-        PlayerPrefs.SetInt(MultiplayerCount, count);
-    }
-    
     private static int GetCount()
     {
-        return PlayerPrefs.GetInt(MultiplayerCount, 8);
+        return Mathf.Clamp(PlayerPrefs.GetInt(MultiplayerCount, 8), 1, 100);
     }
-
 
     [HarmonyPostfix]
     [HarmonyPatch(typeof(MainMenuController), nameof(MainMenuController.EnableMenu))]
     private static void MainMenuController_LoadLobbyMenu(MainMenuController __instance, GameObject menu)
     {
-        if (menu != __instance.lobbySettingsMenu) return;
-
-        var steamLobby = __instance.steamMenu;
-        if (steamLobby)
+        if (menu == __instance.lobbySettingsMenu && __instance.steamMenu)
         {
-            var slider = steamLobby.maxNumPlayersSlider;
-            slider.maxValue = 100;
-            slider.minValue = 1;
-
-            var lastCount = GetCount();
-            slider.Set(lastCount, false);
-            steamLobby.maximumNumberOfPlayers = lastCount;
-            steamLobby.numPlayersInputField.SetText(lastCount.ToString(), false);
-
-            slider.wholeNumbers = true;
-            slider.onValueChanged = new Slider.SliderEvent();
-            slider.onValueChanged.RemoveAllListeners();
-            slider.onValueChanged.AddListener(value =>
-            {
-                var count = Mathf.RoundToInt(value);
-                SaveCount(count);
-                steamLobby.maximumNumberOfPlayers = count;
-                steamLobby.numPlayersInputField.SetText(count.ToString(), false);
-            });
-
-            var text = steamLobby.numPlayersInputField;
-            text.onValueChanged = new TMP_InputField.OnChangeEvent();
-            text.onValueChanged.RemoveAllListeners();
-            text.onValueChanged.AddListener(value =>
-            {
-                if (int.TryParse(value, out var result))
-                {
-                    SaveCount(result);
-                    steamLobby.maxNumPlayersSlider.Set(result, false);
-                    steamLobby.maximumNumberOfPlayers = result;
-                }
-            });
+            __instance.steamMenu.SetMaxNumPlayers(GetCount());
         }
+    }
+
+    // Let players erase the current value before typing. End edit restores an empty field.
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(SteamLobby), nameof(SteamLobby.SetMaxNumPlayers), typeof(string))]
+    private static bool AllowEmptyWhileEditing(SteamLobby __instance, string players)
+    {
+        var input = __instance.numPlayersInputField;
+        return !input || !input.isFocused || !string.IsNullOrEmpty(players);
+    }
+
+    // Keep the game's normalized slider and both input field callbacks.
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(SteamLobby), nameof(SteamLobby.SetMaxNumPlayers), typeof(int))]
+    private static void SaveCount(SteamLobby __instance)
+    {
+        PlayerPrefs.SetInt(MultiplayerCount, Mathf.Clamp(__instance.maximumNumberOfPlayers, 1, 100));
     }
 
     [HarmonyPostfix]
@@ -78,15 +55,21 @@ public static class Patches
     }
 
 
-    [HarmonyPostfix]
+    // Start calls the setter before the menu opens. Restore the preference instead of saving 8.
+    [HarmonyTranspiler]
     [HarmonyPatch(typeof(SteamLobby), nameof(SteamLobby.Start))]
-    private static void SteamLobby_Start(SteamLobby __instance)
+    private static IEnumerable<CodeInstruction> SteamLobby_Start(IEnumerable<CodeInstruction> instructions)
     {
-        __instance.maxNumPlayersSlider.maxValue = 100;
-        __instance.maxNumPlayersSlider.minValue = 1;
-        __instance.maxNumPlayersSlider.wholeNumbers = true;
+        var setter = AccessTools.Method(typeof(SteamLobby), nameof(SteamLobby.SetMaxNumPlayers), [typeof(int)]);
+        var codes = instructions.ToList();
+        for (var i = 1; i < codes.Count; i++)
+        {
+            if (!codes[i].Calls(setter) || codes[i - 1].opcode != OpCodes.Ldc_I4_8) continue;
+            codes[i - 1].opcode = OpCodes.Call;
+            codes[i - 1].operand = AccessTools.Method(typeof(Patches), nameof(GetCount));
+        }
+        return codes;
     }
-
 
     [HarmonyTranspiler]
     [HarmonyPatch(typeof(SteamLobby), nameof(SteamLobby.SetMaxNumPlayersFromSlider), typeof(float))]
