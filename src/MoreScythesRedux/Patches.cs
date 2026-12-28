@@ -14,17 +14,39 @@ public static class Patches
     [HarmonyPatch(typeof(UseItem), nameof(UseItem.SetPlayer))]
     public static void UseItem_SetPlayer(ref UseItem __instance)
     {
-        if (!__instance.gameObject.activeSelf)
+        if (!__instance.gameObject.activeSelf && __instance.GetComponent<CustomScythe>())
         {
             __instance.gameObject.SetActive(true);
         }
     }
 
 
+    private static readonly HashSet<CraftingTable> Tables = new();
+
+    internal static void RefreshTables()
+    {
+        Tables.RemoveWhere(table => !table);
+        foreach (var table in Tables)
+        {
+            AddRecipes(table);
+        }
+    }
+
     [HarmonyPostfix]
     [HarmonyPatch(typeof(CraftingTable), nameof(CraftingTable.Awake))]
     public static void CraftingTable_Awake(ref CraftingTable __instance)
     {
+        if (!__instance.recipeList) return;
+        if (!__instance.name.Contains(ItemHandler.RecipeListAnvil, StringComparison.OrdinalIgnoreCase) &&
+            !__instance.name.Contains(ItemHandler.RecipeListMonsterAnvil, StringComparison.OrdinalIgnoreCase)) return;
+        Tables.RemoveWhere(table => !table);
+        Tables.Add(__instance);
+        AddRecipes(__instance);
+    }
+
+    private static void AddRecipes(CraftingTable __instance)
+    {
+        if (!__instance.recipeList) return;
         foreach (var item in ItemHandler.CustomScythes)
         {
             if (!__instance.name.Contains(item.craftingStation, StringComparison.OrdinalIgnoreCase))
@@ -34,7 +56,7 @@ public static class Patches
 
             if (__instance.recipeList.craftingRecipes.Any(r => r.output2.id == item.id))
             {
-                return;
+                continue;
             }
 
             var recipe = ScriptableObject.CreateInstance<Recipe>();

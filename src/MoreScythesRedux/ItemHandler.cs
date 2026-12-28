@@ -7,146 +7,192 @@ public static class ItemHandler
     internal const int MithrilScytheId = 21811;
     internal const int SuniteScytheId = 21812;
     internal const int GloriteScytheId = 21813;
-    private const string RecipeListAnvil = "new_Anvil";
-    private const string RecipeListMonsterAnvil = "monster_anvil";
+    internal const string RecipeListAnvil = "new_Anvil";
+    internal const string RecipeListMonsterAnvil = "monster_anvil";
     
     internal static readonly List<(int id, int speed, int damage, string craftingStation, List<ItemInfo> inputs, float craftingHours, ItemData data)> CustomScythes = [];
 
-    private static void CreateAndConfigureItem((int id, int speed, int damage, string craftingStation, List<ItemInfo> inputs, float craftingHours) scythe)
+    private static readonly Dictionary<int, ItemSellInfo> SellInfo = new();
+
+    internal static System.Collections.IEnumerator LoadItems()
     {
-        try
+        // One batch at a time. Callbacks only populate this batch, never a later save.
+        while (true)
         {
-            if (Database.Instance.ids.ContainsValue(scythe.id)) return;
-
-            Database.GetData(OriginalScytheId, delegate(ItemData data)
+            var database = Database.Instance;
+            if (!database || SingletonBehaviour<ItemInfoDatabase>.Instance?.allItemSellInfos == null ||
+                Utils.GetItemSellInfo(OriginalScytheId) == null)
             {
-                if (!data)
+                yield return null;
+                continue;
+            }
+
+            foreach (var entry in CustomScythes)
+            {
+                Register(entry.data, SellInfo[entry.id]);
+            }
+
+            (int id, int bar, int speed, int damage, string station, float hours)[] definitions =
+            {
+                (id: AdamantScytheId, bar: ItemID.AdamantBar, speed: 13, damage: 14, station: RecipeListAnvil, hours: 6f),
+                (MithrilScytheId, ItemID.MithrilBar, 14, 18, RecipeListAnvil, 12f),
+                (SuniteScytheId, ItemID.SuniteBar, 15, 22, RecipeListAnvil, 24f),
+                (GloriteScytheId, ItemID.GloriteBar, 16, 26, RecipeListMonsterAnvil, 48f)
+            };
+            var missing = definitions.Where(d => !database.validIDs.Contains(d.id) && !database.ids.ContainsValue(d.id)).ToList();
+            if (missing.Count == 0) yield break;
+
+            var loaded = new Dictionary<int, ItemData>();
+            foreach (var id in missing.Select(d => d.bar).Append(OriginalScytheId))
+            {
+                if (!database.validIDs.Contains(id))
                 {
-                    Plugin.LOG.LogError($"Original item with ID {OriginalScytheId} not found");
-                    return;
+                    Plugin.LOG.LogError($"Missing scythe dependency {id}");
+                    loaded[id] = null;
+                    continue;
                 }
+                Database.GetData<ItemData>(id, data => loaded[id] = data, () => loaded[id] = null);
+            }
 
-                var item = ScriptableObject.CreateInstance<ToolData>();
-                var jsonData = FileLoader.LoadFile(Assembly.GetExecutingAssembly(), $"data.{scythe.id}.json");
-                if (string.IsNullOrEmpty(jsonData))
+            while (database && database == Database.Instance && missing.Count > 0)
+            {
+                if (SingletonBehaviour<ItemInfoDatabase>.Instance?.allItemSellInfos == null ||
+                    Utils.GetItemSellInfo(OriginalScytheId) == null)
                 {
-                    Plugin.LOG.LogError($"Failed to load JSON data for item {scythe.id}");
-                    return;
+                    yield return null;
+                    continue;
                 }
-
-                JsonUtility.FromJsonOverwrite(jsonData, item);
-
-                var iconData = FileLoader.LoadFileBytes(Assembly.GetExecutingAssembly(), $"img.{scythe.id}.png");
-                if (iconData == null)
+                if (loaded.TryGetValue(OriginalScytheId, out var original))
                 {
-                    Plugin.LOG.LogError($"Failed to load icon data for item {scythe.id}");
-                    return;
-                }
-
-                item.icon = SpriteUtil.CreateSprite(iconData, $"Modded item icon {scythe.id}");
-
-                var useItem = Object.Instantiate(data.useItem);
-                if (!useItem)
-                {
-                    Plugin.LOG.LogError("Original scythe has no useItem");
-                    return;
-                }
-                
-                Object.DontDestroyOnLoad(useItem);
-                Object.DontDestroyOnLoad(item);
-
-                item.useItem = useItem;
-                var weaponComponent = useItem.gameObject.GetComponent<Weapon>();
-                var damageSourceComponent = useItem.gameObject.GetComponent<DamageSource>();
-
-                if (!weaponComponent || !damageSourceComponent)
-                {
-                    Plugin.LOG.LogError("Required components not found on useItem");
-                    return;
-                }
-
-                weaponComponent._frameRate = scythe.speed;
-                damageSourceComponent._damageRange.Set(scythe.damage - 8, scythe.damage);
-                useItem.gameObject.SetActive(false);
-
-             
-
-                Database.Instance.ids[item.name.RemoveWhitespace().ToLower()] = item.id;
-                Database.Instance.types[item.id] = typeof(ToolData);
-                Database.Instance.validIDs.Add(item.id);
-
-                var node = Database.Instance.lruList.AddFirst(new Database.CacheItem(item.id, item));
-                foreach (var cacheType in new[] { typeof(ItemData), item.GetType() })
-                {
-                    if (!Database.Instance.cache.TryGetValue(cacheType, out var typeCache))
+                    if (!original || !original.useItem) yield break;
+                    var previousCount = CustomScythes.Count;
+                    foreach (var definition in missing.ToArray())
                     {
-                        typeCache = new Dictionary<object, LinkedListNode<Database.CacheItem>>();
-                        Database.Instance.cache[cacheType] = typeCache;
+                        if (!loaded.TryGetValue(definition.bar, out var bar)) continue;
+                        missing.Remove(definition);
+                        if (!bar || database.validIDs.Contains(definition.id) || database.ids.ContainsValue(definition.id)) continue;
+                        try
+                        {
+                            CreateAndConfigureItem((definition.id, definition.speed, definition.damage, definition.station,
+                                [new ItemInfo { item = bar, amount = 10 }], definition.hours), original);
+                        }
+                        catch (Exception e)
+                        {
+                            Plugin.LOG.LogError($"Failed to create scythe {definition.id}: {e}");
+                        }
                     }
-                    typeCache[item.id] = node;
+                    if (CustomScythes.Count != previousCount)
+                    {
+                        Patches.RefreshTables();
+                    }
                 }
-
-                var originalSellInfo = Utils.GetItemSellInfo(data.id);
-                var itemSellInfo = new ItemSellInfo
-                {
-                    name = item.name,
-                    keyName = item.name,
-                    sellPrice = item.sellPrice,
-                    orbSellPrice = item.orbsSellPrice,
-                    ticketSellPrice = item.ticketSellPrice,
-                    stackSize = item.stackSize,
-                    isMeal = originalSellInfo.isMeal,
-                    isFruit = originalSellInfo.isFruit,
-                    isArtisanryItem = originalSellInfo.isArtisanryItem,
-                    isForageable = item.isForageable,
-                    isPotion = originalSellInfo.isPotion,
-                    isGem = item.isGem,
-                    isAnimalProduct = item.isAnimalProduct,
-                    itemType = originalSellInfo.itemType,
-                    rarity = item.rarity,
-                    decorationType = item.decorationType,
-                };
-
-                SingletonBehaviour<ItemInfoDatabase>.Instance.allItemSellInfos.Add(item.id, itemSellInfo);
-                var newScythe = (scythe.id, scythe.speed, scythe.damage, scythe.craftingStation, scythe.inputs, scythe.craftingHours, item);
-
-                if (CustomScythes.Exists(a => a.id == newScythe.id)) return;
-                
-                CustomScythes.Add(newScythe);  
-                Plugin.LOG.LogInfo($"Created item {item.id} with name {item.name}");
-
-            });
-        }
-        catch (Exception ex)
-        {
-            Plugin.LOG.LogError($"Exception while creating item {scythe.id}: {ex.Message}\n{ex.StackTrace}");
+                if (missing.Count > 0) yield return null;
+            }
+            if (database && database == Database.Instance) yield break;
         }
     }
 
-    public static void CreateScytheItems()
+    private static void Register(ItemData item, ItemSellInfo info)
     {
-        Database.GetData(ItemID.AdamantBar, delegate(ItemData data)
-        {
-            var adamantScythe = (AdamantScytheId, 13, 14, RecipeListAnvil, (List<ItemInfo>) [new ItemInfo {item = data, amount = 10}], 6f);
-            CreateAndConfigureItem(adamantScythe);
-        });
+        var db = Database.Instance;
+        SellInfo[item.id] = info;
+        SingletonBehaviour<ItemInfoDatabase>.Instance.allItemSellInfos[item.id] = info;
+        db.ids[item.name.RemoveWhitespace().ToLowerInvariant()] = item.id;
+        db.types[item.id] = typeof(ToolData);
+        db.validIDs.Add(item.id);
 
-        Database.GetData(ItemID.MithrilBar, delegate(ItemData data)
+        // Both cache keys must point to the same live LRU node.
+        LinkedListNode<Database.CacheItem> node = null;
+        foreach (var type in new[] { typeof(ItemData), typeof(ToolData) })
         {
-            var mithrilScythe = (MithrilScytheId, 14, 18, RecipeListAnvil, (List<ItemInfo>) [new ItemInfo {item = data, amount = 10}], 12f);
-            CreateAndConfigureItem(mithrilScythe);
-        });
+            if (!db.cache.TryGetValue(type, out var cache))
+            {
+                db.cache[type] = cache = new Dictionary<object, LinkedListNode<Database.CacheItem>>();
+            }
+            if (cache.TryGetValue(item.id, out var existing) && existing.List == db.lruList)
+            {
+                if (ReferenceEquals(existing.Value.Data, item) && node == null)
+                {
+                    node = existing;
+                }
+                else if (existing != node)
+                {
+                    db.lruList.Remove(existing);
+                }
+            }
+            node ??= db.lruList.AddFirst(new Database.CacheItem(item.id, item));
+            cache[item.id] = node;
+        }
+    }
 
-        Database.GetData(ItemID.SuniteBar, delegate(ItemData data)
+    private static void CreateAndConfigureItem((int id, int speed, int damage, string craftingStation, List<ItemInfo> inputs, float craftingHours) scythe, ItemData data)
+    {
+        var originalSellInfo = Utils.GetItemSellInfo(data.id);
+        if (originalSellInfo == null) return;
+        var jsonData = FileLoader.LoadFile(Assembly.GetExecutingAssembly(), $"data.{scythe.id}.json");
+        if (string.IsNullOrEmpty(jsonData))
         {
-            var suniteScythe = (SuniteScytheId, 15, 22, RecipeListAnvil, (List<ItemInfo>) [new ItemInfo {item = data, amount = 10}], 24f);
-            CreateAndConfigureItem(suniteScythe);
-        });
+            Plugin.LOG.LogError($"Failed to load JSON data for item {scythe.id}");
+            return;
+        }
 
-        Database.GetData(ItemID.GloriteBar, delegate(ItemData data)
+        var iconData = FileLoader.LoadFileBytes(Assembly.GetExecutingAssembly(), $"img.{scythe.id}.png");
+        if (iconData == null)
         {
-            var gloriteScythe = (GloriteScytheId, 16, 26, RecipeListMonsterAnvil, (List<ItemInfo>) [new ItemInfo {item = data, amount = 10}], 48f);
-            CreateAndConfigureItem(gloriteScythe);
-        });
+            Plugin.LOG.LogError($"Failed to load icon data for item {scythe.id}");
+            return;
+        }
+
+        var item = ScriptableObject.CreateInstance<ToolData>();
+        JsonUtility.FromJsonOverwrite(jsonData, item);
+        item.icon = SpriteUtil.CreateSprite(iconData, $"Modded item icon {scythe.id}");
+
+        var useItem = Object.Instantiate(data.useItem);
+        var weaponComponent = useItem.GetComponent<Weapon>();
+        var damageSourceComponent = useItem.GetComponent<DamageSource>();
+        if (!weaponComponent || !damageSourceComponent)
+        {
+            Object.Destroy(useItem.gameObject);
+            Object.Destroy(item);
+            Plugin.LOG.LogError("Required components not found on useItem");
+            return;
+        }
+
+        Object.DontDestroyOnLoad(useItem.gameObject);
+        Object.DontDestroyOnLoad(item);
+        item.useItem = useItem;
+        useItem.gameObject.AddComponent<CustomScythe>();
+
+        weaponComponent._frameRate = scythe.speed;
+        damageSourceComponent._damageRange.Set(scythe.damage - 8, scythe.damage);
+        useItem.gameObject.SetActive(false);
+
+        var itemSellInfo = new ItemSellInfo
+        {
+            name = item.name,
+            keyName = item.name,
+            sellPrice = item.sellPrice,
+            orbSellPrice = item.orbsSellPrice,
+            ticketSellPrice = item.ticketSellPrice,
+            stackSize = item.stackSize,
+            isMeal = originalSellInfo.isMeal,
+            isFruit = originalSellInfo.isFruit,
+            isArtisanryItem = originalSellInfo.isArtisanryItem,
+            isForageable = item.isForageable,
+            isPotion = originalSellInfo.isPotion,
+            isGem = item.isGem,
+            isAnimalProduct = item.isAnimalProduct,
+            itemType = originalSellInfo.itemType,
+            rarity = item.rarity,
+            decorationType = item.decorationType,
+        };
+
+        Register(item, itemSellInfo);
+        var newScythe = (scythe.id, scythe.speed, scythe.damage, scythe.craftingStation, scythe.inputs, scythe.craftingHours, item);
+
+        CustomScythes.Add(newScythe);
+        Plugin.LOG.LogInfo($"Created item {item.id} with name {item.name}");
     }
 }
+
+internal sealed class CustomScythe : MonoBehaviour { }

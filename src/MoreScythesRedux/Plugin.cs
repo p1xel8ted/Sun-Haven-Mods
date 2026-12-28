@@ -14,23 +14,36 @@ public class Plugin : BaseUnityPlugin
     {
         SceneManager.sceneLoaded += (_, _) =>
         {
-            try
+            if (!_loading)
             {
-                // The item database doesn't exist on the first scene load; a later load will try again.
-                if (!Database.Instance) return;
-                ItemHandler.CreateScytheItems();
-            }
-            catch (Exception e)
-            {
-                LOG?.LogError($"Failed to create scythes: {e}");
+                StartCoroutine(LoadItems());
             }
         };
-        
+
         LOG = Logger;
         Harmony.CreateAndPatchAll(Assembly.GetExecutingAssembly(), PluginGuid);
         Shared.ModLogging.Init(Config, Logger);
     }
     
+    private bool _loading;
+
+    private System.Collections.IEnumerator LoadItems()
+    {
+        _loading = true;
+        try
+        {
+            var batch = ItemHandler.LoadItems();
+            while (batch.MoveNext())
+            {
+                yield return batch.Current;
+            }
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
     private void OnDestroy()
     {
         OnDisable();
