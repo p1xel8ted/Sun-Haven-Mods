@@ -17,9 +17,6 @@ public static class Patches
     private const string TentacleMonsterEmblem = "Tentacle Monster Emblem";
     private const string AncientNagaCrook = "Ancient Naga Crook";
     private const string AncientAngelQuill = "Ancient Angel Quill";
-    private const string AncientNelVarian = "Ancient Nel'Varian";
-    private const string AncientWithergate = "Ancient Withergate";
-    private const string AncientSunHaven = "Ancient Sun Haven";
     private const string OriginsOfSunHavenAndElios = "Origins of Sun Haven and Elios";
     private const string OriginsOfTheGrandTree = "Origins of the Grand Tree";
     private const string OriginsOfDynus = "Origins of Dynus";
@@ -30,9 +27,6 @@ public static class Patches
 
     private static readonly HashSet<string> ExcludedNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        AncientNelVarian,
-        AncientWithergate,
-        AncientSunHaven,
         FairyWings,
         ManaSap,
         MysteriousAntler,
@@ -64,7 +58,7 @@ public static class Patches
 
             // Use the English description field (always available as fallback regardless of game language)
             // to identify museum items once at load time, then use IDs for all subsequent checks
-            if (item.description.Contains(WouldLookGoodInAMuseum, StringComparison.OrdinalIgnoreCase))
+            if (item.description?.Contains(WouldLookGoodInAMuseum, StringComparison.OrdinalIgnoreCase) == true)
             {
                 MuseumItemIds.Add(itemId);
             }
@@ -82,7 +76,9 @@ public static class Patches
 
     private static bool IsMuseumItem(int id, float price)
     {
-        return MuseumItemIds.Contains(id) && price <= 11f;
+        // These bundles can be sold before their description is loaded.
+        return price <= 11f && (id is >= 20103 and <= 20113 or >= 20150 and <= 20160 or >= 20200 and <= 20209 ||
+                               MuseumItemIds.Contains(id));
     }
 
     private static void BackupItemPrices(ItemSellInfo itemSellInfo, int item)
@@ -165,12 +161,25 @@ public static class Patches
     private static void ModifyItem(ItemSellInfo item, int id)
     {
         if (!Plugin.Enabled.Value) return;
-        if (IsMuseumItem(id, item.sellPrice))
+        var originalSellPrice = GetOriginalSellPrice(item, id);
+        switch (id)
         {
-            var originalSellPrice = GetOriginalSellPrice(item, id);
+            case 20100: // Ancient Sun Haven Sword
+                item.sellPrice = originalSellPrice * Plugin.Multiplier.Value / 3;
+                return;
+            case 20101: // Ancient Nel'Varian Sword
+                item.orbSellPrice = GetOriginalOrbSellPrice(item, id) * Plugin.Multiplier.Value / 2;
+                return;
+            case 20102: // Ancient Withergate Sword
+                item.ticketSellPrice = GetOriginalTicketSellPrice(item, id) * Plugin.Multiplier.Value / 2;
+                return;
+        }
+
+        if (IsMuseumItem(id, originalSellPrice))
+        {
             if (ExcludedNames.Contains(item.name))
             {
-                AdjustSellPriceForExcludedNames(item, id);
+                AdjustSellPriceForExcludedNames(item);
             }
             else if (item.name.Equals(LeafieTrinket, StringComparison.OrdinalIgnoreCase))
             {
@@ -192,7 +201,7 @@ public static class Patches
         Plugin.Log("Restoring prices...");
         foreach (var item in SingletonBehaviour<ItemInfoDatabase>.Instance.allItemSellInfos)
         {
-            var itemName = Utils.GetNameByID(item.Key);
+            var itemName = item.Value.name;
             if (BackUpSellPrices.TryGetValue(item.Key, out var sellPrice))
             {
                 item.Value.sellPrice = sellPrice;
@@ -222,13 +231,9 @@ public static class Patches
         onComplete.Invoke();
     }
 
-    private static void AdjustSellPriceForExcludedNames(ItemSellInfo item, int id)
+    private static void AdjustSellPriceForExcludedNames(ItemSellInfo item)
     {
         if (!Plugin.Enabled.Value) return;
-        var originalSellPrice = GetOriginalSellPrice(item, id);
-        var originalOrbPrice = GetOriginalOrbSellPrice(item, id);
-        var originalTicketPrice = GetOriginalTicketSellPrice(item, id);
-
         if (item.name.Contains(FairyWings, StringComparison.OrdinalIgnoreCase) || item.name.Contains(ManaSap, StringComparison.OrdinalIgnoreCase) || item.name.Contains(MysteriousAntler, StringComparison.OrdinalIgnoreCase))
         {
             item.sellPrice = 0f;
@@ -253,21 +258,6 @@ public static class Patches
             item.ticketSellPrice = Plugin.Multiplier.Value;
             Plugin.Log($"Adjusted ticket sell price for {item.name} to {item.ticketSellPrice}", debug: true);
         }
-        else if (item.name.Contains(AncientNelVarian, StringComparison.OrdinalIgnoreCase) && item.sellPrice <= 101f)
-        {
-            item.orbSellPrice = originalOrbPrice * Plugin.Multiplier.Value / 2;
-            Plugin.Log($"Adjusted orb sell price for {item.name} to {item.orbSellPrice}", debug: true);
-        }
-        else if (item.name.Contains(AncientWithergate, StringComparison.OrdinalIgnoreCase) && item.sellPrice <= 101f)
-        {
-            item.ticketSellPrice = originalTicketPrice * Plugin.Multiplier.Value / 2;
-            Plugin.Log($"Adjusted ticket sell price for {item.name} to {item.ticketSellPrice}", debug: true);
-        }
-        else if (item.name.Contains(AncientSunHaven, StringComparison.OrdinalIgnoreCase) && item.sellPrice <= 101f)
-        {
-            item.sellPrice = originalSellPrice * Plugin.Multiplier.Value / 3;
-            Plugin.Log($"Adjusted gold sell price for {item.name} to {item.sellPrice}", debug: true);
-        }
     }
 
     private static void AdjustOtherConditions(ItemSellInfo item, int id)
@@ -275,17 +265,17 @@ public static class Patches
         if (!Plugin.Enabled.Value) return;
         var originalSellPrice = GetOriginalSellPrice(item, id);
 
-        if (item.name.Contains(OriginsOfSunHavenAndElios, StringComparison.OrdinalIgnoreCase) && item.sellPrice <= 2f)
+        if (item.name.Contains(OriginsOfSunHavenAndElios, StringComparison.OrdinalIgnoreCase) && originalSellPrice <= 2f)
         {
             item.sellPrice = originalSellPrice * 10 * Plugin.Multiplier.Value / 2;
             Plugin.Log($"Adjusted gold sell price for {item.name} to {item.sellPrice}", debug: true);
         }
-        else if (item.name.Contains(OriginsOfTheGrandTree, StringComparison.OrdinalIgnoreCase) && item.sellPrice <= 2f)
+        else if (item.name.Contains(OriginsOfTheGrandTree, StringComparison.OrdinalIgnoreCase) && originalSellPrice <= 2f)
         {
             item.sellPrice = originalSellPrice * 10 * Plugin.Multiplier.Value / 2;
             Plugin.Log($"Adjusted gold sell price for {item.name} to {item.sellPrice}", debug: true);
         }
-        else if (item.name.Contains(OriginsOfDynus, StringComparison.OrdinalIgnoreCase) && item.sellPrice <= 2f)
+        else if (item.name.Contains(OriginsOfDynus, StringComparison.OrdinalIgnoreCase) && originalSellPrice <= 2f)
         {
             item.sellPrice = originalSellPrice * 10 * Plugin.Multiplier.Value / 2;
             Plugin.Log($"Adjusted gold sell price for {item.name} to {item.sellPrice}", debug: true);
@@ -311,6 +301,7 @@ public static class Patches
         Plugin.Log("Applying price changes...");
         foreach (var item in SingletonBehaviour<ItemInfoDatabase>.Instance.allItemSellInfos)
         {
+            BackupItemPrices(item.Value, item.Key);
             ModifyItem(item.Value, item.Key);
         }
 
@@ -326,7 +317,13 @@ public static class Patches
     [HarmonyPatch(typeof(PlayerInventory), nameof(PlayerInventory.LoadPlayerInventory))]
     private static void Player_Initialize(PlayerInventory __instance)
     {
-        BackUpPrices();
-        ApplyPriceChanges();
+        if (Plugin.Enabled.Value)
+        {
+            ApplyPriceChanges();
+        }
+        else
+        {
+            BackUpPrices();
+        }
     }
 }
