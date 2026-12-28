@@ -9,7 +9,8 @@ public static class Patches
     private static readonly FieldInfo CropInfosField = AccessTools.Field(typeof(ItemInfoDatabase), nameof(ItemInfoDatabase.cropInfos));
     private static readonly MethodInfo ScarecrowGetter = AccessTools.Property(typeof(CropSaveData), nameof(CropSaveData.scareCrowEffects)).GetGetMethod();
 
-    private static readonly FieldInfo ModifiedCropInfosField = AccessTools.Field(typeof(Patches), nameof(ModifiedCropInfos));
+    private static readonly MethodInfo CropLookup = AccessTools.PropertyGetter(typeof(Dictionary<int, CropInfo>), "Item");
+    private static readonly MethodInfo ModifiedLookup = AccessTools.Method(typeof(Patches), nameof(GetOvernightCrop));
     private static readonly MethodInfo ReplaceCropDieMethodScarecrow = AccessTools.Method(typeof(Patches), nameof(CropDieReplacerScarecrow));
 
     internal static Dictionary<int, CropInfo> ModifiedCropInfos = new();
@@ -53,6 +54,34 @@ public static class Patches
         }
     }
 
+    private static Dictionary<int, CropInfo> _source;
+
+    private static CropInfo GetOvernightCrop(Dictionary<int, CropInfo> original, int id)
+    {
+        if (original == _source && ModifiedCropInfos.TryGetValue(id, out var modified)) return modified;
+
+        // Scene loading can add a crop before the next full scan.
+        return ApplySettings(original[id]);
+    }
+
+    private static CropInfo ApplySettings(CropInfo original)
+    {
+        var crop = original.Clone();
+        if (Plugin.PlantSeedsInAnyFarmType.Value)
+        {
+            crop.farmType = FarmType.Any;
+        }
+        if (Plugin.PlantSeedsInAnySeason.Value)
+        {
+            crop.seasons = AllSeasons;
+        }
+        if (Plugin.EverythingIsRegrowable.Value)
+        {
+            crop.regrowable = true;
+        }
+        return crop;
+    }
+
     [HarmonyTranspiler]
     [HarmonyPatch(typeof(DecorationUpdater), nameof(DecorationUpdater.Crop_UpdateMetaOvernight))]
     public static IEnumerable<CodeInstruction> DecorationUpdater_Crop_UpdateMetaOvernight_Transpiler(IEnumerable<CodeInstruction> instructions)
@@ -66,10 +95,11 @@ public static class Patches
             {
                 var code = codes[index];
 
-                if (code.LoadsField(CropInfosField))
+                // Consume the original dictionary and key, just like the indexer.
+                if (code.Calls(CropLookup) && index >= 4 && codes[index - 4].LoadsField(CropInfosField))
                 {
-                    code.operand = ModifiedCropInfosField;
-                    WriteLog($"Replaced {nameof(CropInfosField)} with {nameof(ModifiedCropInfos)}", LogType.Info);
+                    code.opcode = System.Reflection.Emit.OpCodes.Call;
+                    code.operand = ModifiedLookup;
                 }
 
                 if (code.Calls(CropDieMethod) && codes[index - 4].Calls(ScarecrowGetter))
@@ -115,12 +145,19 @@ public static class Patches
     [HarmonyPatch(typeof(Seeds), nameof(Seeds.Awake))]
     public static void Seeds_Awake(Seeds __instance)
     {
+        if (__instance is RandomSeeds random && random.randomSeeds != null)
+        {
+            foreach (var seed in random.randomSeeds)
+            {
+                ProcessSeed(seed);
+            }
+        }
         ProcessSeed(__instance._seedItem);
     }
 
     [HarmonyPostfix]
-    [HarmonyPatch(typeof(UIHandler), nameof(UIHandler.ResetEvents))]
-    public static void UIHandler_ResetEvents(UIHandler __instance)
+    [HarmonyPatch(typeof(UIHandler), nameof(UIHandler.ResetEventsAfterLoadScene))]
+    public static void UIHandler_ResetEventsAfterLoadScene()
     {
         ScenePortalManager.onLoadedWorld -= RunUpdaters;
         ScenePortalManager.onFinishLoadingDecorations -= RunUpdaters;
@@ -159,24 +196,10 @@ public static class Patches
         // while crops were still loading would be missing entries forever and make
         // the overnight patch throw for those crops. Everything after this point
         // runs without yielding, so it can't be interrupted half-cloned.
-        ModifiedCropInfos = SingletonBehaviour<ItemInfoDatabase>._instance.cropInfos.ToDictionary(
-            kvp => kvp.Key,
-            kvp => kvp.Value.Clone()
-        );
-
-        WriteLog($"UpdateModifiedCropInfos: cloned {ModifiedCropInfos.Count} crop infos", LogType.Info);
-
-        foreach (var cropInfo in ModifiedCropInfos)
-        {
-            var ogData = GetOriginalSeedData(cropInfo.Key);
-            var crop = cropInfo.Value;
-            crop.farmType = Plugin.PlantSeedsInAnyFarmType.Value ? FarmType.Any : ogData.farmType;
-            crop.seasons = Plugin.PlantSeedsInAnySeason.Value ? AllSeasons : ogData.seasons;
-            crop.regrowable = Plugin.EverythingIsRegrowable.Value || ogData.regrowable;
-
-            WriteLog($"UpdateModifiedCropInfos: {cropInfo.Key} with farmType={crop.farmType} ({ogData.farmType}), seasons={string.Join(", ", crop.seasons)} ({string.Join(", ", ogData.seasons)}), regrowable={crop.regrowable} ({ogData.regrowable}))", LogType.Info);
-        }
-
+        var source = SingletonBehaviour<ItemInfoDatabase>._instance.cropInfos;
+        ModifiedCropInfos = source.ToDictionary(entry => entry.Key, entry => ApplySettings(entry.Value));
+        _source = source;
+        WriteLog($"Updated {ModifiedCropInfos.Count} crop infos", LogType.Info);
         yield break;
     }
 
@@ -209,7 +232,7 @@ public static class Patches
     private static CropInfo GetOriginalSeedData(int id)
     {
         if (!CropDatabaseReady) return null;
-        return SingletonBehaviour<ItemInfoDatabase>._instance.cropInfos.FirstOrDefault(a => a.Key == id).Value;
+        return SingletonBehaviour<ItemInfoDatabase>._instance.cropInfos.TryGetValue(id, out var crop) ? crop : null;
     }
 
     private static IEnumerator UpdateAllSeeds()
@@ -263,40 +286,52 @@ public static class Patches
         ProcessSeed(__instance._seedItem);
     }
 
-    [HarmonyPrefix]
-    [HarmonyPatch(typeof(Shop), nameof(Shop.SetStartingItems))]
-    public static void Shop_SetStartingItems(Shop __instance, ref MerchantTable table)
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(Shop), nameof(Shop.ResetShop))]
+    private static void Shop_ResetShop(Shop __instance, ref IEnumerator __result)
     {
-        if (!Plugin.AddOutOfSeasonSeedsToFarmingShop.Value || __instance.seasonalMerchantTables == null) return;
+        if (!Plugin.AddOutOfSeasonSeedsToFarmingShop.Value || __instance.seasonalMerchantTables is not { Count: > 0 }) return;
+        __result = AddSeasonalStock(__instance, __result);
+    }
 
+    private static IEnumerator AddSeasonalStock(Shop shop, IEnumerator original)
+    {
+        yield return original;
+        if (!shop || !shop._shopPanel) yield break;
+
+        // Vanilla has already rendered the base table, current season and rolled stock.
+        var seen = new HashSet<int>(shop.merchantTable.startingItems2.Select(item => item.id));
         var season = SingletonBehaviour<DayCycle>.Instance.Season;
-
-        foreach (var t in __instance.seasonalMerchantTables.Where(t => t.Key != season))
+        if (shop.seasonalMerchantTables.TryGetValue(season, out var current) && current)
         {
-            table.randomShopItems.AddRange(t.Value.randomShopItems);
-            table.randomShopItems = table.randomShopItems.Distinct().ToList();
-
-            table.randomShopItems2.AddRange(t.Value.randomShopItems2);
-            table.randomShopItems2 = table.randomShopItems2.Distinct().ToList();
-
-            table.startingItems.AddRange(t.Value.startingItems);
-            table.startingItems = table.startingItems.Distinct().ToList();
-
-            table.startingItems2.AddRange(t.Value.startingItems2);
-            table.startingItems2 = table.startingItems2.Distinct().ToList();
+            seen.UnionWith(current.startingItems2.Select(item => item.id));
+        }
+        foreach (var group in SingletonBehaviour<SaleManager>.Instance.merchantItems[shop.merchantTable])
+        {
+            if (group == null || group.Count == 0) break;
+            seen.UnionWith(group.Select(item => item.id));
         }
 
-        //fix the viewport height to fit all items
-        var newCount = table.randomShopItems.Count + table.randomShopItems2.Count + table.startingItems.Count + table.startingItems2.Count + SingletonBehaviour<SaleManager>.Instance.merchantItems[__instance.merchantTable].Where(list => list is { Count: > 0 }).Sum(list => list.Count);
+        var additions = shop.seasonalMerchantTables.Where(pair => pair.Key != season && pair.Value)
+            .SelectMany(pair => pair.Value.startingItems2)
+            .Where(item => item.id != 0 && seen.Add(item.id)).ToList();
+        if (additions.Count == 0) yield break;
 
-        var component = __instance._shopPanel.GetComponent<RectTransform>();
-        if (__instance.bernardShop)
+        var extra = ScriptableObject.CreateInstance<MerchantTable>();
+        try
         {
-            newCount += 21;
+            extra.startingItems2 = additions;
+            yield return shop.SetStartingItems(extra);
+        }
+        finally
+        {
+            UnityEngine.Object.Destroy(extra);
         }
 
-        var newSizeY = (newCount + 1f) * (62 + 8);
-        component.sizeDelta = new Vector2(component.sizeDelta.x, newSizeY);
+        if (!shop || !shop._shopPanel) yield break;
+        var panel = shop._shopPanel.GetComponent<RectTransform>();
+        var count = panel.childCount;
+        panel.sizeDelta = new Vector2(panel.sizeDelta.x, (count + 1) / 2 * 62 + 10 + count / 2 * 11);
     }
 
     private static void ProcessSeed(SeedData data)
