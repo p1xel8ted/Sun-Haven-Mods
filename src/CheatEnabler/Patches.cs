@@ -18,10 +18,10 @@ public class Patches
 
     [HarmonyPostfix]
     [HarmonyPatch(typeof(Player), nameof(Player.InitializeAsOwner))]
-    [HarmonyPatch(typeof(Player), nameof(Player.InitializeAsClient))]
-    public static void Player_InitializeAsOwner()
+    public static void Player_InitializeAsOwner(Player __instance)
     {
-        if (PlayerPrefs.GetInt("CheatEnabler") == 1) return;
+        if (!__instance.IsOwner || __instance != Player.Instance || PlayerPrefs.GetInt("CheatEnabler") == 1) return;
+        if (!DialogueController.Instance || DialogueController.Instance.DialogueOnGoing) return;
 
         var lang = LocalizationManager.CurrentLanguageCode;
         var message = Lang.DlcMessageTranslations.TryGetValue(lang, out var messageTranslation) ? messageTranslation : "Cheat Enabler will not allow you to add/spawn items that are marked as DLC items regardless if you own the DLC or not. Please do not raise bug reports regarding this.";
@@ -43,7 +43,7 @@ public class Patches
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.abandonquest))]
-    public static bool QuantumConsoleManager_abandonquest(string questname)
+    public static bool QuantumConsoleManager_abandonquest(ref string questname)
     {
         var questDictionary = SingletonBehaviour<QuestManager>.Instance.questDictionary;
         var caseSensitiveKey = questDictionary.GetCaseSensitiveKey(questname);
@@ -53,6 +53,7 @@ public class Patches
             return false; //don't let the original method run
         }
 
+        questname = caseSensitiveKey;
         return true; //let the original method run
     }
 
@@ -83,33 +84,14 @@ public class Patches
     [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.addrangeofitems))]
     public static bool QuantumConsoleManager_addrangeofitems(string item, int range, int amount = 1)
     {
-        var id = Database.GetID(item);
-        if (id <= 0)
+        // Unknown names return zero in the current database. The game also accepts a starting ID.
+        var first = Database.GetID(item);
+        if (first <= 0 && int.TryParse(item, out var id))
         {
-            Utils.LogToPlayer($"Item '{item}' not found. Please use /finditemid to get valid item names.");
-            return false; //don't let the original method run
+            first = id;
         }
-
-        var dlcItemFound = false;
-        for (var i = 0; i < range; i++)
-        {
-            var innerId = Database.GetID(item);
-            if (innerId <= 0)
-            {
-                Utils.LogToPlayer($"Item with ID '{i}' not found. Please use /finditemid to get valid item names.");
-                return false; //don't let the original method run
-            }
-
-            Database.GetData(innerId, delegate(ItemData data)
-            {
-                if (!data.isDLCItem) return;
-                dlcItemFound = true;
-                Utils.LogToPlayer($"Unfortunately, {data.FormattedName} ({data.ID}) is a DLC item and cannot be added via Cheat Enabler.");
-            });
-            if (dlcItemFound) return false; //don't let the original method run
-        }
-
-        return true; //let the original method run
+        ItemCommands.Add(first, range, amount);
+        return false;
     }
 
     [HarmonyPrefix]
@@ -126,6 +108,7 @@ public class Patches
     [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.skiptoworldquest))]
     public static bool QuantumConsoleManager_skiptoworldquest(int breakpoint)
     {
+        if (breakpoint == 9 && skippingWithergate) return true;
         if (breakpoint is 1 or 2 or 3 or 4 or 5 or 6 or 7 or 8) return true; //let the original method run
 
         Utils.LogToPlayer($"The breakpoint '{breakpoint}' is not a valid breakpoint. Please use 1, 2, 3, 4, 5, 6, 7, 8. Use /getworldquestskipbreakpoints to see a list of skipped quests for each breakpoint.");
@@ -142,11 +125,26 @@ public class Patches
         return false;
     }
 
+    // Withergate first calls skiptoworldquest(9) to reset and advance the main story.
+    [ThreadStatic] private static bool skippingWithergate;
+
+    [HarmonyFinalizer]
+    [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.skiptoworldquestwithergate))]
+    private static void FinishWithergate(bool __state)
+    {
+        skippingWithergate = __state;
+    }
+
     [HarmonyPrefix]
     [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.skiptoworldquestwithergate))]
-    public static bool QuantumConsoleManager_skiptoworldquestwithergate(int breakpoint)
+    public static bool QuantumConsoleManager_skiptoworldquestwithergate(int breakpoint, out bool __state)
     {
-        if (breakpoint is 1 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19) return true; //let the original method run
+        __state = skippingWithergate;
+        if (breakpoint is 1 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19)
+        {
+            skippingWithergate = true;
+            return true;
+        }
 
         Utils.LogToPlayer($"The breakpoint '{breakpoint}' is not a valid breakpoint. Please use 1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19. Use /getworldquestskipwithergatebreakpoints to see a list of skipped quests for each breakpoint.");
         return false;
@@ -177,7 +175,7 @@ public class Patches
         var caseSensitiveKey = questDictionary.GetCaseSensitiveKey(questname);
         if (caseSensitiveKey.IsNullOrWhiteSpace())
         {
-            Utils.LogToPlayer($"The quest '{questname}' does not exist. Please use /printallbbquests to get valid quest names.");
+            Utils.LogToPlayer($"The quest '{questname}' does not exist. Please use /printallquests to get valid quest names.");
             return false; //don't let the original method run
         }
 
@@ -189,23 +187,7 @@ public class Patches
     [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.spawnpet))]
     public static bool QuantumConsoleManager_spawnpet(ref string petname)
     {
-        var petID = Database.GetID(petname);
-        if (petID <= 0)
-        {
-            Utils.LogToPlayer($"Pet '{petname}' not found. Please use /finditemid to get valid pet names.");
-            return false;
-        }
-
-        Database.GetData(petID, delegate(PetData data)
-        {
-            if (!data.isDLCItem)
-            {
-                SingletonBehaviour<PetManager>.Instance.SpawnPet(Player.Instance, new PetItem(data.id));
-                return;
-            }
-
-            Utils.LogToPlayer($"Unfortunately, {data.FormattedName} ({data.ID}) is a DLC item and cannot be spawned via Cheat Enabler.");
-        });
+        ItemCommands.SpawnPet(Database.GetID(petname));
         return false;
     }
 
@@ -275,12 +257,6 @@ public class Patches
     [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.sendmail))]
     public static bool QuantumConsoleManager_sendmail(ref string mailName)
     {
-        if (!Application.isEditor && mailName is "CuteMountDLCMail" or "CutePetDLCMail" or "SpookyMountDLCMail" or "SpookyPetDLCMail" or "WithergateMaskMail1" or "SparklingSundressandArmorMail" or "BabyDragonMail" or "BabyTigerMail" or "GoldenRecordAndFiveCustomRecordsMail" or "OceanShoreDLCMail" or "MushyDLCMail" or "SeasideDLCMail" or "TrickOrTreatDLCMail" or "SpiritPetalDLCMail" or "RockNRollDLCMail" or "CyberpopDLCMail" or "FunkyMonkeyDLCMail" or "DreamyRamDLCMail" or "PopSensationDLCMail" or "StarlightDLCMail" or "ToyDLCMail" or "SnowDayDLCMail" or "TisTheSeasonDLCMail" or "SugarRushDLCMail")
-        {
-            Utils.LogToPlayer($"The mail '{mailName}' is related to DLC content and cannot be added via Cheat Enabler.");
-            return false;
-        }
-
         var mail = SingletonBehaviour<MailManager>.Instance.mailDictionary;
 
         var caseSensitiveKey = mail.GetCaseSensitiveKey(mailName);
@@ -291,6 +267,13 @@ public class Patches
         }
 
         mailName = caseSensitiveKey;
+        if (!Application.isEditor && mailName is "CuteMountDLCMail" or "CutePetDLCMail" or "SpookyMountDLCMail" or "SpookyPetDLCMail" or "WithergateMaskMail1" or "SparklingSundressandArmorMail" or "BabyDragonMail" or "BabyTigerMail" or "GoldenRecordAndFiveCustomRecordsMail" or "OceanShoreDLCMail" or "MushyDLCMail" or "SeasideDLCMail" or "TrickOrTreatDLCMail" or "SpiritPetalDLCMail" or "RockNRollDLCMail" or "CyberpopDLCMail" or "FunkyMonkeyDLCMail" or "DreamyRamDLCMail" or "PopSensationDLCMail" or "StarlightDLCMail" or "ToyDLCMail" or "SnowDayDLCMail" or "TisTheSeasonDLCMail" or "SugarRushDLCMail"
+            or "EmeraldEleganceDLCMail" or "SqueakyCleanDLCMail" or "FlamesAndAshesDLCMail" or "TeaTempleDLCMail" or "SnowYetiDLCMail")
+        {
+            Utils.LogToPlayer($"The mail '{mailName}' is related to DLC content and cannot be added via Cheat Enabler.");
+            return false;
+        }
+
         return true;
     }
 
@@ -392,25 +375,18 @@ public class Patches
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.additem))]
-    public static bool QuantumConsoleManager_additem(string item)
+    public static bool QuantumConsoleManager_additem(string item, int amount)
     {
-        var id = Database.GetID(item);
-        if (id <= 0)
-        {
-            Utils.LogToPlayer($"Item '{item}' not found. Please use /finditemid to get valid item names.");
-            return false; //don't let the original method run
-        }
+        ItemCommands.Add(Database.GetID(item), 1, amount);
+        return false;
+    }
 
-        Database.GetData(id, delegate(ItemData data)
-        {
-            if (!data.isDLCItem)
-            {
-                return;
-            }
-
-            Utils.LogToPlayer($"Unfortunately, {data.FormattedName} ({data.ID}) is a DLC item and cannot be added via Cheat Enabler.");
-        });
-        return true; //let the original method run
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(QuantumConsoleManager), nameof(QuantumConsoleManager.additembyid))]
+    public static bool QuantumConsoleManager_additembyid(int id, int amount)
+    {
+        ItemCommands.Add(id, 1, amount);
+        return false;
     }
 
     [HarmonyPostfix]

@@ -32,6 +32,7 @@ public static class CheatEnablerCommands
         { 1, "TheSunDragonsProtection2Quest" },
         { 2, "TheSunDragonsProtection3Quest" },
         { 3, "TheSunDragonsProtection4Quest" },
+        { 4, "TheSunDragonsProtection4Quest" },
         { 5, "TheSunDragonsProtection8Quest" },
         { 6, "ClearingTheRoad1Quest" },
         { 7, "TheMysteryOfNelvari2Quest" },
@@ -71,7 +72,7 @@ public static class CheatEnablerCommands
 
     private static readonly Dictionary<int, string[]> progressFlagsWithergate = new()
     {
-        { 6, ["TheSunDragonsProtection8Quest", "TimeOfNeedCutscene1", "TimeOfNeedCutscene2", "NelvariTree", "CompleteNelvariTree0", "CompleteNelvariTree1", "CompleteNelvariTree2", "CompleteNelvariTree3"] },
+        { 6, ["TheSunDragonsProtection8Quest", "TimeOfNeedCutscene1", "TimeOfNeedCutscene2"] },
         { 7, ["NorthTownMonster", "ClearingTheRoad1Quest", "ClearingTheRoadCutscene1"] },
         { 8, ["ClearingTheRoad2Quest", "ClearingTheRoadCutscene2"] },
         { 9, ["JourneyToWithergate1Quest", "JourneyToWithergateCutscene1"] },
@@ -92,8 +93,7 @@ public static class CheatEnablerCommands
     {
         var affectedQuests = new List<string>();
 
-        // // Start base world quest for Withergate
-        // affectedQuests.Add("StartWorldQuest: skiptoworldquest(9)");
+        // The game advances the base story before applying Withergate progress.
         getworldquestskipbreakpoints(9);
 
         // Handle quest starts
@@ -103,12 +103,19 @@ public static class CheatEnablerCommands
         }
 
         // Handle progress flags
-        for (var i = 1; i <= breakpoint; i++)
+        for (var i = 1; i <= Math.Min(breakpoint, 19); i++)
         {
             if (progressFlagsWithergate.TryGetValue(i, out var value))
             {
                 affectedQuests.AddRange(value.Select(flag => $"SetProgress: {flag}"));
             }
+        }
+
+        if (breakpoint == 6)
+        {
+            affectedQuests.Add("StartQuest: TheMysteryOfNelvari1Quest");
+            affectedQuests.Add("StartQuest: SunDragonsApprentice1Quest");
+            AddTreeReset(affectedQuests);
         }
 
         foreach (var quest in affectedQuests)
@@ -162,7 +169,7 @@ public static class CheatEnablerCommands
         }
 
         // Handle progress flags
-        for (var i = 1; i <= breakpoint; i++)
+        for (var i = 1; i <= Math.Min(breakpoint, 8); i++)
         {
             if (progressFlagsNelvari.TryGetValue(i, out var value))
             {
@@ -173,7 +180,6 @@ public static class CheatEnablerCommands
         // Handle specific quests starting at breakpoint 6
         if (breakpoint == 6)
         {
-            affectedQuests.Add("StartQuest: ClearingTheRoad1Quest");
             affectedQuests.Add("StartQuest: TheMysteryOfNelvari1Quest");
             affectedQuests.Add("StartQuest: SunDragonsApprentice1Quest");
         }
@@ -181,17 +187,21 @@ public static class CheatEnablerCommands
         // Handle Nelvari Tree progress
         if (breakpoint <= 8)
         {
-            for (var i = 0; i <= 3; i++)
-            {
-                affectedQuests.Add($"SetProgress: CompleteNelvariTree{i}");
-            }
-
-            affectedQuests.Add("SetProgress: NelvariTree");
+            AddTreeReset(affectedQuests);
         }
 
         foreach (var quest in affectedQuests)
         {
             Utils.LogToPlayer($"{quest}");
+        }
+    }
+
+    private static void AddTreeReset(List<string> changes)
+    {
+        changes.Add("SetProgress: NelvariTree = 0");
+        for (var i = 0; i <= 3; i++)
+        {
+            changes.Add($"SetProgress: CompleteNelvariTree{i} = false");
         }
     }
 
@@ -205,7 +215,7 @@ public static class CheatEnablerCommands
             affectedQuests.Add($"StartQuest: {start}");
         }
 
-        for (var i = 2; i <= breakpoint; i++)
+        for (var i = 2; i <= Math.Min(breakpoint, 8); i++)
         {
             if (progressFlags.TryGetValue(i, out var progressFlag))
             {
@@ -310,7 +320,7 @@ public static class CheatEnablerCommands
     [Command]
     public static void printallteleportlocations()
     {
-        Utils.LogToPlayer("SH, WG, NV, BSD");
+        Utils.LogToPlayer("SH, WG, NV, BSD, GC");
     }
 
     [Command]
@@ -351,10 +361,14 @@ public static class CheatEnablerCommands
     [Command]
     public static void printcompletedquests()
     {
-        var completedQuests = SingletonBehaviour<GameSave>.Instance.CurrentSave.characterData.QuestData;
-        foreach (var quest in completedQuests)
+        var save = SingletonBehaviour<GameSave>.Instance;
+        Utils.LogToPlayer("Quests marked complete by the game (includes abandoned and skipped quests):");
+        foreach (var key in SingletonBehaviour<QuestManager>.Instance.questDictionary.Keys)
         {
-            Utils.LogToPlayer($"{quest.Key}");
+            if (save.GetProgressBoolCharacter(key) && !Player.Instance.QuestList.questLog.ContainsKey(key))
+            {
+                Utils.LogToPlayer(key);
+            }
         }
     }
 
@@ -382,31 +396,6 @@ public static class CheatEnablerCommands
     public static void savegame()
     {
         Utils.SaveGame(true);
-    }
-
-    [Command]
-    public static void additembyid(int itemId, int amount = 1)
-    {
-        var item = Utils.GetNameByID(itemId);
-        var qcm = Object.FindObjectOfType<QuantumConsoleManager>();
-        try
-        {
-            Database.GetData(itemId, delegate(ItemData data)
-            {
-                if (data.isDLCItem)
-                {
-                    Utils.LogToPlayer($"Unfortunately, {data.FormattedName} is a DLC item and cannot be added via Cheat Enabler.");
-                }
-                else
-                {
-                    qcm.additem(item, amount);
-                }
-            }, () => throw new Exception());
-        }
-        catch (Exception)
-        {
-            Utils.LogToPlayer($"Failed to add item {item} to inventory. Try /finditemid to get the correct item id.");
-        }
     }
 
     [Command]
