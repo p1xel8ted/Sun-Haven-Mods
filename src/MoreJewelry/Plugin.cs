@@ -55,8 +55,7 @@ public class Plugin : BaseUnityPlugin
     {
         LOG = Logger;
         
-        UIHandler.OnInventoryOpened += UI.UIHandler_OpenInventory;
-        UIHandler.OnInventoryClosed += UI.UIHandler_CloseInventory;
+        Patches.BindInventoryEvents();
         
         Debug = Config.Bind("00. Debug", "Debug", false, new ConfigDescription("Enable debug logging.", null, new ConfigurationManagerAttributes {IsAdvanced = false, Order = 99}));
         UseAdjustedEquipping = Config.Bind("01. General", "Use Adjusted Equipping", true, new ConfigDescription("Use adjusted equipping logic for rings, amulets, and keepsakes.", null, new ConfigurationManagerAttributes {Order = 0}));

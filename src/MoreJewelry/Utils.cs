@@ -25,7 +25,6 @@ public static class Utils
     {
         Log("Resetting mod as user has returned to the main menu.");
         UI.SlotsCreated = false;
-        UI.ActionAttached = false;
         UI.OriginalKeepsakeSlot = null;
         UI.OriginalAmuletSlot = null;
         UI.InventoryTransform = null;

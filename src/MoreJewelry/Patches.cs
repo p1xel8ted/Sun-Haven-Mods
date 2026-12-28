@@ -41,6 +41,7 @@ public static class Patches
     [HarmonyPatch(typeof(PlayerInventory), nameof(PlayerInventory.LoadPlayerInventory))]
     private static void PlayerInventory_LoadPlayerInventory(PlayerInventory __instance)
     {
+        if (!IsLocalInventory(__instance)) return;
         var savedItems = SingletonBehaviour<GameSave>.Instance?.CurrentSave?.characterData?.Items;
         if (savedItems == null) return;
 
@@ -60,6 +61,29 @@ public static class Patches
             __instance.Items[kvp.Key].item = kvp.Value.Item;
             __instance.Items[kvp.Key].id = kvp.Value.Item.ID();
             __instance.Items[kvp.Key].amount = kvp.Value.Amount;
+        }
+    }
+
+    // A missing item provider leaves an empty placeholder. Preserve the saved armor
+    // on write without handing an unregistered ID to the game's icon or stat code.
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(GameSave), nameof(GameSave.SavePlayerInventory), new[] { typeof(List<SlotItemData>) })]
+    private static void PreserveMissingJewelry(GameSave __instance, ref List<SlotItemData> Items)
+    {
+        var saved = __instance.CurrentSave?.characterData?.Items;
+        if (saved == null || Items == null || Items.Count <= Const.NewAmuletSlotTwo) return;
+        List<SlotItemData> copy = null;
+        for (var slot = Const.BaseSlot; slot <= Const.NewAmuletSlotTwo; slot++)
+        {
+            if (Items[slot]?.item?.ID() != 0 || !saved.TryGetValue((short)slot, out var entry) ||
+                entry?.Item is not ArmorItem armor || armor.ID() == 0 || PSS.Database.ValidID(armor.ID())) continue;
+
+            copy ??= new List<SlotItemData>(Items);
+            copy[slot] = new SlotItemData(armor, entry.Amount, slot, null);
+        }
+        if (copy != null)
+        {
+            Items = copy;
         }
     }
 
@@ -92,6 +116,7 @@ public static class Patches
     [HarmonyPatch(typeof(PlayerInventory), nameof(PlayerInventory.LoadPlayerInventory))]
     private static void PlayerInventory_LoadPlayerInventory_Migrate(PlayerInventory __instance)
     {
+        if (!IsLocalInventory(__instance)) return;
         try
         {
             // Make sure native setup has run so Const.BaseSlot is known before touching the save.
@@ -100,6 +125,10 @@ public static class Patches
                 __instance.SetUpInventoryData();
             }
 
+            if (GearSlots.Count == 0 && __instance._slots.Length > 0)
+            {
+                Const.BaseSlot = __instance._slots.Length;
+            }
             MigrateJewelrySlots(Const.BaseSlot);
         }
         catch (Exception e)
@@ -183,7 +212,7 @@ public static class Patches
     [HarmonyPatch(typeof(PlayerInventory), nameof(PlayerInventory.OpenMajorPanel))]
     private static void PlayerInventory_Initialize(PlayerInventory __instance, int panelIndex)
     {
-        if (panelIndex != 0) return;
+        if (panelIndex != 0 || !IsLocalInventory(__instance)) return;
 
         if (UI.SlotsCreated && UI.GearPanel != null)
         {
@@ -343,54 +372,42 @@ public static class Patches
         return slot != null && Patches.GearSlots.Contains(slot);
     }
     
-    /// <summary>
-    /// Harmony prefix patch for the SwapItems method of the Inventory class.
-    /// </summary>
-    /// <param name="__instance">The instance of the Inventory being patched.</param>
-    /// <param name="slot1">The first slot involved in the swap operation.</param>
-    /// <remarks>
-    /// This method modifies the behavior of the item swapping process in the inventory.
-    /// It includes custom logic for handling the swapping of items in keepsake, amulet, and ring slots.
-    /// <para>The method checks if the main slot for each item type is filled and attempts to swap with an alternate empty slot if available.</para>
-    /// <para>Uses <see cref="Utils.SlotFilled"/> to check if a slot is filled and <see cref="Utils.GetSlotName"/> for logging purposes.</para>
-    /// </remarks>
     [HarmonyPrefix]
     [HarmonyPatch(typeof(Inventory), nameof(Inventory.SwapItems))]
-    private static void Inventory_SwapItems(ref Inventory __instance, ref int slot1)
+    private static bool Inventory_SwapItems(Inventory __instance, ref int slot1, ref int slot2)
     {
-        if (!Plugin.UseAdjustedEquipping.Value)
+        if (__instance is not PlayerInventory inventory || !IsLocalInventory(inventory)) return true;
+        if (slot1 is not (Const.MainRingSlot or Const.MainKeepsakeSlot or Const.MainAmuletSlot)) return true;
+
+        // The game sends the first empty bag index (-1 when full) for a main-slot removal.
+        if (slot2 < 0 || slot2 >= inventory.Items.Count) return false;
+        if (!Plugin.UseAdjustedEquipping.Value || !Utils.SlotFilled(inventory, slot2)) return true;
+
+        var alternatives = slot1 switch
         {
-            Utils.Log("Adjusted equipping disabled. Skipping slot swapping logic.");
-            return;
-        }
-        
-        // Helper method to handle slot swapping
-        var inv = __instance;
+            Const.MainRingSlot => new[] { Const.SecondaryRingSlot, Const.NewRingSlotOne, Const.NewRingSlotTwo },
+            Const.MainKeepsakeSlot => new[] { Const.NewKeepsakeSlotOne, Const.NewKeepsakeSlotTwo },
+            _ => new[] { Const.NewAmuletSlotOne, Const.NewAmuletSlotTwo }
+        };
 
-        // Keepsake slot handling
-        TrySwapSlot(ref slot1, Const.MainKeepsakeSlot, Const.NewKeepsakeSlotOne, Const.NewKeepsakeSlotTwo);
-
-        // Amulet slot handling
-        TrySwapSlot(ref slot1, Const.MainAmuletSlot, Const.NewAmuletSlotOne, Const.NewAmuletSlotTwo);
-
-        // Ring slot handling
-        TrySwapSlot(ref slot1, Const.MainRingSlot, Const.SecondaryRingSlot, Const.NewRingSlotOne, Const.NewRingSlotTwo);
-        return;
-
-        void TrySwapSlot(ref int slot, int mainSlot, params int[] alternateSlots)
+        // Alternate slots are passed as the source, even when unequipping.
+        if (alternatives.Contains(slot2))
         {
-            if (slot != mainSlot || !Utils.SlotFilled(inv, mainSlot)) return;
-            foreach (var altSlot in alternateSlots)
-            {
-                if (Utils.SlotFilled(inv, altSlot)) continue;
-                slot = altSlot;
-                Utils.Log($"Redirecting to empty slot: {Utils.GetSlotName(altSlot)}");
-                return;
-            }
-            Utils.Log($"No empty slots found for {Utils.GetSlotName(mainSlot)}. Redirect aborted.");
+            slot1 = slot2;
+            slot2 = inventory.GetFirstEmptySlot();
+            return slot2 >= 0;
         }
+
+        if (slot2 >= inventory.maxSlots || !Utils.SlotFilled(inventory, slot1)) return true;
+        foreach (var alternate in alternatives)
+        {
+            if (alternate >= inventory.Items.Count || Utils.SlotFilled(inventory, alternate)) continue;
+            slot1 = alternate;
+            break;
+        }
+        return true;
     }
-    
+
     /// <summary>
     /// Harmony postfix patch for PlayerInventory's GetStat method.
     /// </summary>
@@ -404,7 +421,7 @@ public static class Patches
     [HarmonyPatch(typeof(PlayerInventory), nameof(PlayerInventory.GetStat))]
     public static void PlayerInventory_GetStat(ref PlayerInventory __instance, StatType stat, ref float __result)
     {
-        if (Plugin.MakeSlotsStorageOnly.Value) return;
+        if (!IsLocalInventory(__instance) || Plugin.MakeSlotsStorageOnly.Value) return;
         if (__instance.Items.Count <= Const.NewAmuletSlotTwo) return;
         __result += __instance.GetStatValueFromSlot(ArmorType.Ring, Const.NewRingSlotOne, 2, stat);
         __result += __instance.GetStatValueFromSlot(ArmorType.Ring, Const.NewRingSlotTwo, 3, stat);
@@ -426,9 +443,7 @@ public static class Patches
     [HarmonyPatch(typeof(PlayerInventory), nameof(PlayerInventory.Awake))]
     public static void PlayerInventory_Awake(ref PlayerInventory __instance)
     {
-        if (UI.ActionAttached) return;
-        UI.ActionAttached = true;
-
+        // Awake runs once per inventory, including remote players.
         Utils.Log("Attaching RemoveNullValuesAndLogFromDictionary action to OnInventoryUpdated event.");
         var instance = __instance;
         __instance.OnInventoryUpdated += () =>
@@ -438,6 +453,7 @@ public static class Patches
                 Plugin.LOG.LogError("OnInventoryUpdated: PlayerInventory instance is null. It is advised to restart your game.");
                 return;
             }
+            if (!IsLocalInventory(instance)) return;
             Utils.Log("OnInventoryUpdated: Cleaning armor dictionaries.");
             Utils.RemoveNullValuesAndLogFromDictionary(instance.currentRealArmor, "CurrentRealArmor");
             Utils.RemoveNullValuesAndLogFromDictionary(instance.currentArmor, "CurrentArmor");
@@ -456,13 +472,71 @@ public static class Patches
     [HarmonyPatch(typeof(PlayerInventory), nameof(PlayerInventory.LateUpdate))]
     private static void PlayerInventory_EquipNonVisualArmor(ref PlayerInventory __instance)
     {
-        if (__instance.Items.Count <= Const.NewAmuletSlotTwo) return;
-        __instance.EquipNonVisualArmor(Const.NewRingSlotOne, ArmorType.Ring, 2);
-        __instance.EquipNonVisualArmor(Const.NewRingSlotTwo, ArmorType.Ring, 3);
-        __instance.EquipNonVisualArmor(Const.NewKeepsakeSlotOne, ArmorType.Keepsake, 1);
-        __instance.EquipNonVisualArmor(Const.NewKeepsakeSlotTwo, ArmorType.Keepsake, 2);
-        __instance.EquipNonVisualArmor(Const.NewAmuletSlotOne, ArmorType.Amulet, 1);
-        __instance.EquipNonVisualArmor(Const.NewAmuletSlotTwo, ArmorType.Amulet, 2);
+        var inventory = __instance;
+        if (!inventory._player || !inventory._player.IsOwner || !IsLocalInventory(inventory) ||
+            inventory.Items == null || inventory.Items.Count <= Const.NewAmuletSlotTwo) return;
+
+        UpdateArmor(inventory, Const.NewRingSlotOne, ArmorType.Ring, 2);
+        UpdateArmor(inventory, Const.NewRingSlotTwo, ArmorType.Ring, 3);
+        UpdateArmor(inventory, Const.NewKeepsakeSlotOne, ArmorType.Keepsake, 1);
+        UpdateArmor(inventory, Const.NewKeepsakeSlotTwo, ArmorType.Keepsake, 2);
+        UpdateArmor(inventory, Const.NewAmuletSlotOne, ArmorType.Amulet, 1);
+        UpdateArmor(inventory, Const.NewAmuletSlotTwo, ArmorType.Amulet, 2);
+    }
+
+    private static readonly Dictionary<int, (PlayerInventory Inventory, int Id)> PendingArmor = new();
+
+    private static void UpdateArmor(PlayerInventory inventory, int slot, ArmorType type, int offset)
+    {
+        var id = Plugin.MakeSlotsStorageOnly.Value ? 0 : inventory.Items[slot].id;
+        var key = (type, offset);
+        if (inventory.currentRealArmor.TryGetValue(key, out var previous))
+        {
+            if (previous && previous.id == id) return;
+            inventory.currentRealArmor.Remove(key);
+            if (previous)
+            {
+                previous.UnequipArmor(inventory._player, false);
+            }
+        }
+        if (id == 0)
+        {
+            PendingArmor.Remove(slot);
+            return;
+        }
+        if (PendingArmor.TryGetValue(slot, out var pending) && pending.Inventory == inventory && pending.Id == id) return;
+        LoadArmor(inventory, slot, type, offset, id);
+    }
+
+    private static void LoadArmor(PlayerInventory inventory, int slot, ArmorType type, int offset, int id)
+    {
+        PendingArmor[slot] = (inventory, id);
+        PSS.Database.GetData<ArmorData>(id, armor =>
+        {
+            if (!PendingArmor.TryGetValue(slot, out var requested) || requested.Inventory != inventory || requested.Id != id) return;
+            PendingArmor.Remove(slot);
+            if (!inventory || !IsLocalInventory(inventory) || !inventory._player || !inventory._player.IsOwner ||
+                !armor || armor.id != id || armor.armorType != type || Plugin.MakeSlotsStorageOnly.Value ||
+                inventory.Items.Count <= slot || inventory.Items[slot].id != id) return;
+            inventory.currentRealArmor[(type, offset)] = armor;
+            armor.EquipArmor(inventory._player, false);
+        }, () =>
+        {
+            if (PendingArmor.TryGetValue(slot, out var request) && request.Inventory == inventory && request.Id == id)
+            {
+                PendingArmor.Remove(slot);
+            }
+        });
+    }
+
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(UIHandler), nameof(UIHandler.ResetEventsAfterLoadScene))]
+    internal static void BindInventoryEvents()
+    {
+        UIHandler.OnInventoryOpened -= UI.UIHandler_OpenInventory;
+        UIHandler.OnInventoryClosed -= UI.UIHandler_CloseInventory;
+        UIHandler.OnInventoryOpened += UI.UIHandler_OpenInventory;
+        UIHandler.OnInventoryClosed += UI.UIHandler_CloseInventory;
     }
 
     /// <summary>
@@ -479,6 +553,7 @@ public static class Patches
     {
         if (menu == __instance.homeMenu || menu == __instance.newCharacterMenu || menu == __instance.loadCharacterMenu || menu == __instance.singlePlayerMenu || menu == __instance.multiplayerMenu)
         {
+            PendingArmor.Clear();
             Utils.ResetMod();
         }
     }

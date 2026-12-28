@@ -30,11 +30,6 @@ public static class UI
     /// </summary>
     internal static bool SlotsCreated { get; set; }
 
-    /// <summary>
-    /// Gets or sets a value indicating whether an action has been attached.
-    /// </summary>
-    internal static bool ActionAttached { get; set; }
-
     internal static GameObject OriginalKeepsakeSlot { get; set; }
     internal static GameObject OriginalAmuletSlot { get; set; }
     internal static Transform InventoryTransform { get; set; }
@@ -418,6 +413,7 @@ public static class UI
     /// </remarks>
     internal static void UpdatePanelVisibility()
     {
+        if (GearPanel == null) return;
         //toggle is false, so we need to ensure the panel is visible and in the shown location
         if (!Plugin.ShowPanelToggle.Value)
         {
