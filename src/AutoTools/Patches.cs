@@ -8,78 +8,74 @@ namespace AutoTools;
 [SuppressMessage("ReSharper", "InconsistentNaming")]
 public static class Patches
 {
-    private static Dictionary<EnemyAI, float> EnemyAIDictionary { get; } = new();
+    private static readonly HashSet<EnemyAI> Enemies = new();
+    private static Collider2D _retryCollider;
+    private static short _scene;
 
-    internal static bool EnemyInArea => EnemyAIDictionary.Any();
-
-    internal static float ClosestDistance
+    internal static bool EnemyInArea()
     {
-        get
-        {
-            UpdateDistances();
-            return EnemyAIDictionary.Any() ? EnemyAIDictionary.Min(a => a.Value) : float.MaxValue;
-        }
+        Enemies.RemoveWhere(enemy => !enemy || enemy._dead || !enemy.isActiveAndEnabled || !enemy.Active || !enemy.SameScene);
+        return Enemies.Any(enemy => !Plugin.UseCombatRange.Value || Utils.GetDistance(enemy) <= Plugin.CombatRange.Value);
     }
 
-    // Cursor-based detection — runs every frame in Player.Update
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.FixedUpdateOLD))]
+    [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.Awake))]
+    private static void TrackEnemy(EnemyAI __instance)
+    {
+        if (__instance is NPCAI || __instance._dead || !__instance.isActiveAndEnabled || !__instance.Active || !__instance.SameScene) return;
+        Enemies.Add(__instance);
+    }
+
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(UIHandler), nameof(UIHandler.ResetEventsAfterLoadScene))]
+    private static void ResetEvents()
+    {
+        Enemies.Clear();
+        _retryCollider = null;
+        Tools.ResetCursorDetection();
+        Plugin.BindEvents();
+    }
+
     [HarmonyPostfix]
     [HarmonyPatch(typeof(Player), nameof(Player.Update))]
     private static void Player_Update(Player __instance)
     {
-        if (Plugin.ToolDetectionMode.Value != DetectionMode.Cursor) return;
-        if (__instance == null || Player.Instance == null || __instance != Player.Instance) return;
-
-        Tools.DetectToolAtCursor();
-    }
-
-    // Reset cursor detection on scene change
-    [HarmonyPostfix]
-    [HarmonyPatch(typeof(ScenePortalSpot), nameof(ScenePortalSpot.OnTriggerEnter2D))]
-    private static void ScenePortalSpot_OnTriggerEnter2D(ScenePortalSpot __instance)
-    {
-        UpdateDistances();
-        Tools.ResetCursorDetection();
-    }
-
-    // Enemy tracking — shared by both modes
-    [HarmonyPostfix]
-    [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.FixedUpdateOLD))]
-    private static void EnemyAI_FixedUpdate(EnemyAI __instance)
-    {
-        if (__instance is NPCAI || !__instance.SameScene || __instance.freezeMovementAnimation) return;
-        EnemyAIDictionary.RemoveAll(a => a == null || a._dead || a.gameObject.activeSelf == false);
-        EnemyAIDictionary[__instance] = Utils.GetDistance(__instance);
-    }
-
-    private static void UpdateDistances()
-    {
-        var keysToRemove = EnemyAIDictionary.Keys
-            .Where(enemy => enemy == null || enemy._dead || !enemy.gameObject.activeSelf)
-            .ToList();
-
-        foreach (var key in keysToRemove)
+        if (!__instance || __instance.IsMainMenuPlayer || __instance != Player.Instance) return;
+        if (GameManager.SceneTransitioning || _scene != ScenePortalManager.ActiveSceneIndex)
         {
-            EnemyAIDictionary.Remove(key);
+            _scene = ScenePortalManager.ActiveSceneIndex;
+            _retryCollider = null;
+            Tools.ResetCursorDetection();
+            if (GameManager.SceneTransitioning) return;
         }
 
-        foreach (var enemy in EnemyAIDictionary.Keys.ToList())
+        if (Tools.HandleRollover(__instance)) return;
+        if (Plugin.ToolDetectionMode.Value == DetectionMode.Cursor)
         {
-            var newDistance = Utils.GetDistance(enemy);
-            EnemyAIDictionary[enemy] = newDistance;
+            _retryCollider = null;
+            Tools.DetectToolAtCursor();
         }
     }
 
     [HarmonyPostfix]
-    [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.Awake))]
-    private static void EnemyAI_Awake(ref EnemyAI __instance)
+    [HarmonyPatch(typeof(PlayerInteractions), nameof(PlayerInteractions.OnTriggerStay2D))]
+    private static void RetryWhenLoaded(PlayerInteractions __instance, Collider2D collider)
     {
-        if (__instance is NPCAI) return;
-        var distance = Utils.GetDistance(__instance);
-        EnemyAIDictionary.TryAdd(__instance, distance);
-        var ai = __instance;
-        __instance.onDie += () => { EnemyAIDictionary.RemoveAll(a => a == ai); };
-        __instance.onDestinationReached += () => { EnemyAIDictionary[ai] = Utils.GetDistance(ai); };
-        __instance.onFinishedPath += () => { EnemyAIDictionary[ai] = Utils.GetDistance(ai); };
+        if (_retryCollider == collider)
+        {
+            PlayerInteractions_OnTriggerEnter2D(__instance, collider);
+        }
+    }
+
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(PlayerInteractions), nameof(PlayerInteractions.OnTriggerExit2D))]
+    private static void CancelRetry(Collider2D collider)
+    {
+        if (_retryCollider == collider)
+        {
+            _retryCollider = null;
+        }
     }
 
     // Legacy proximity-based detection — only active in Proximity mode
@@ -94,8 +90,10 @@ public static class Patches
 
         if (Utils.IsInFarmTile() && !Plugin.EnableAutoToolOnFarmTiles.Value) return;
 
+        Tools.WaitingForData = false;
         Tools.UpdateColliders(collider);
 
         Tools.RunToolActions(collider);
+        _retryCollider = Tools.WaitingForData ? collider : null;
     }
 }

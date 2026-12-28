@@ -79,7 +79,10 @@ public static class ToolDictionaries
     private static readonly Dictionary<int, string> ScytheData = new()
     {
         {3000, "Scythe"},
-        {10810, "Old Scythe"},
+        {21810, "Adamant Scythe"},
+        {21811, "Mithril Scythe"},
+        {21812, "Sunite Scythe"},
+        {21813, "Glorite Scythe"},
         {30007, "Dev Scythe"},
     };
 

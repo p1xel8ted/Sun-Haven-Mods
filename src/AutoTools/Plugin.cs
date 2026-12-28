@@ -35,8 +35,7 @@ public class Plugin : BaseUnityPlugin
     {
         LOG = Logger;
 
-        WateringCan.onWateringCanEmpty += FindNextWateringCan;
-        WateringCan.onFillUpWateringCan += FillWateringCanProper;
+        BindEvents();
 
         EnableAutoTool = Config.Bind(CategoryGeneral, "Enable AutoTools", true, new ConfigDescription("Enable AutoTools.", null, new ConfigurationManagerAttributes {Order = 30}));
         ToolDetectionMode = Config.Bind(CategoryGeneral, "Detection Mode", DetectionMode.Cursor, new ConfigDescription("Cursor: switches tools based on what you aim at (mouse/right stick). Proximity: legacy mode, switches based on what you walk near.", null, new ConfigurationManagerAttributes {Order = 29}));
@@ -59,12 +58,10 @@ public class Plugin : BaseUnityPlugin
         Shared.ModLogging.Init(Config, Logger);
     }
 
-    private static void FillWateringCanProper()
+    internal static void BindEvents()
     {
-        if (!Player.Instance) return;
-        if (Player.Instance.CurrentItem is not WateringCanItem item) return;
-        var wc = ((WateringCanData) Utils.GetItemData(item.id)).waterCapacity;
-        item.WaterAmount = wc;
+        WateringCan.onWateringCanEmpty -= FindNextWateringCan;
+        WateringCan.onWateringCanEmpty += FindNextWateringCan;
     }
 
     private void OnDestroy()
@@ -75,7 +72,7 @@ public class Plugin : BaseUnityPlugin
     private void OnDisable()
     {
         WateringCan.onWateringCanEmpty -= FindNextWateringCan;
-        WateringCan.onFillUpWateringCan -= FillWateringCanProper;
+        Tools.ResetCursorDetection();
         LOG.LogError($"Plugin {PluginName} was disabled/destroyed! Unless you are exiting the game, please install Keep Alive! - https://www.nexusmods.com/sunhaven/mods/31");
     }
 
@@ -89,8 +86,10 @@ public class Plugin : BaseUnityPlugin
 
     private static void FindNextWateringCan()
     {
-        Utils.Notify(Tools.YourWateringCanIsEmpty, Tools.GetBestWateringCanId(), true);
-        Tools.FindBestTool(Tools.Tool.WateringCan);
+        if (!EnableAutoTool.Value || !EnableAutoWateringCan.Value || !Player.Instance) return;
+        if (Player.Instance.CurrentItem is not WateringCanItem can) return;
+        Utils.Notify(Tools.YourWateringCanIsEmpty, can.id, true);
+        Tools.QueueRollover(can);
     }
 }
 

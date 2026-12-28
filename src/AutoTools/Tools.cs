@@ -53,12 +53,13 @@ public static class Tools
         // Don't switch on farm tiles unless enabled
         if (Utils.IsInFarmTile() && !Plugin.EnableAutoToolOnFarmTiles.Value) return;
 
+        WaitingForData = false;
         var detected = DetectToolForPosition(aimPos);
 
         if (detected == null) return;
         if (detected == _lastDetectedTool) return;
 
-        SwitchToTool(detected.Value);
+        if (!SwitchToTool(detected.Value)) return;
         _lastDetectedTool = detected;
         _lastSwitchTime = Time.time;
     }
@@ -215,8 +216,12 @@ public static class Tools
         // 6. Water detection — fishing rod or watering can refill
         if (gm.HasWater(tilePos))
         {
-            FindBestTool(Tool.WateringCan);
-            if (!WateringCanHasWater(true) && Plugin.EnableAutoWateringCan.Value)
+            if (Plugin.EnableAutoWateringCan.Value)
+            {
+                FindBestTool(Tool.WateringCan);
+                if (WateringCanIndex < 0 && WaitingForData) return null;
+            }
+            if (Plugin.EnableAutoWateringCan.Value && WateringCanIndex >= 0 && !WateringCanHasWater(true))
             {
                 Plugin.DebugLog("Cursor: Detected water — watering can needs refill.");
                 return Tool.WateringCan;
@@ -236,6 +241,8 @@ public static class Tools
 
     internal static void ResetCursorDetection()
     {
+        _emptyCan = null;
+        _pendingAction = null;
         _lastDetectedTool = null;
     }
 
@@ -243,118 +250,133 @@ public static class Tools
 
     #region Shared
 
-    private static bool ShouldAllowSwitch()
-    {
-        if (!Plugin.EnableEnemyDetection.Value) return true;
+    private static WateringCanItem _emptyCan;
+    private static WateringCan _pendingAction;
+    internal static bool WaitingForData;
 
-        if (Plugin.UseCombatRange.Value)
+    internal static void QueueRollover(WateringCanItem can)
+    {
+        _emptyCan = can;
+    }
+
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(WateringCan), nameof(WateringCan.Use1))]
+    private static void BeforeWatering(WateringCan __instance, out bool __state)
+    {
+        __state = Player.Instance && Player.Instance._useItem == __instance &&
+                  Player.Instance.CurrentItem is WateringCanItem { WaterAmount: > 0 };
+    }
+
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(WateringCan), nameof(WateringCan.Use1))]
+    private static void AfterWatering(WateringCan __instance, bool __state)
+    {
+        // Trying an already empty can also raises the event, without scheduling Action.
+        if (__state && _emptyCan is { WaterAmount: 0 })
         {
-            var distance = Patches.ClosestDistance;
-            var limit = Plugin.CombatRange.Value;
-            if (distance <= limit)
-            {
-                Plugin.DebugLog($"Closest distance ({distance}) is within combat range ({limit}). Blocking switch.");
-                return false;
-            }
+            _pendingAction = __instance;
         }
-        else if (Patches.EnemyInArea)
+    }
+
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(WateringCan), nameof(WateringCan.Action))]
+    private static void WateringCan_Action(WateringCan __instance)
+    {
+        if (_pendingAction == __instance)
         {
-            Plugin.DebugLog("Enemy in area. Blocking switch.");
+            _pendingAction = null;
+        }
+    }
+
+    internal static bool HandleRollover(Player player)
+    {
+        if (_emptyCan == null) return false;
+        if (!Plugin.EnableAutoTool.Value || !Plugin.EnableAutoWateringCan.Value || !player.PlayerInventory ||
+            player.ItemIndex < 0 || player.ItemIndex >= player.PlayerInventory.Items.Count ||
+            player.CurrentItem != _emptyCan || _emptyCan.WaterAmount > 0)
+        {
+            _emptyCan = null;
+            _pendingAction = null;
             return false;
         }
 
+        // The empty event fires before the delayed watering action.
+        if ((_pendingAction && player._useItem == _pendingAction) || player._useItem is WateringCan { Attacking: true }) return true;
+        _emptyCan = null;
+        if (!ShouldAllowSwitch() || (Utils.IsInFarmTile() && !Plugin.EnableAutoToolOnFarmTiles.Value)) return false;
+        WaitingForData = false;
+        var next = FindBestTool(Tool.WateringCan);
+        if (WaitingForData && !WateringCanHasWater())
+        {
+            _emptyCan = player.CurrentItem as WateringCanItem;
+            return false;
+        }
+        if (next.index < 0 || !WateringCanHasWater()) return false;
+        player.PlayerInventory.SetActionBarSlot(next.index);
+        _lastSwitchTime = Time.time;
         return true;
     }
 
-    private static void SwitchToTool(Tool tool)
+    private static bool ShouldAllowSwitch()
+    {
+        var player = Player.Instance;
+        if (_pendingAction && player && player._useItem == _pendingAction) return false;
+        if (!player || player.IsMainMenuPlayer || !player.IsOwner || !player.PlayerInventory || player.InCombat || player.pause || player.Sleeping ||
+            player.Pathing || Cutscene.Active || UIHandler.InventoryOpen || GameManager.SceneTransitioning ||
+            !PlayerInput.AllowInput || !PlayerInput.AllowChangeActionBarItem || player._useItem is Weapon { Attacking: true } ||
+            !TileManager.Instance || !SceneSettingsManager.Instance || !SingletonBehaviour<GameManager>.Instance ||
+            SingletonBehaviour<GameSave>.Instance?.CurrentSave?.characterData == null) return false;
+        return !Plugin.EnableEnemyDetection.Value || !Patches.EnemyInArea();
+    }
+
+    private static bool SwitchToTool(Tool tool)
     {
         var result = FindBestTool(tool);
-        if (result.toolData == null) return;
-
-        if (Utils.CanUse(result.toolData))
-        {
-            Utils.SetActionBar(result.index);
-        }
+        if (!result.toolData || !ShouldAllowSwitch()) return false;
+        Player.Instance.PlayerInventory.SetActionBarSlot(result.index);
+        return true;
     }
 
     #endregion
 
     #region Tool Lookup
 
-    internal static int GetBestWateringCanId()
-    {
-        var toolDict = ReadOnlyDictionary(Tool.WateringCan);
-        foreach (var toolEntry in toolDict.OrderByDescending(a => a.Key))
-        {
-            foreach (var item in Player.Instance.PlayerInventory._actionBarIcons.Where(a => a.ItemImage is not null))
-            {
-                var toolData = Utils.GetItemData(item.ItemImage.item.ID()) as ToolData;
-                if (toolData == null || toolData.id != toolEntry.Key || !Utils.CanUse(toolData)) continue;
-
-                if (item.ItemImage.item is WateringCanItem wc)
-                {
-                    return wc.id;
-                }
-            }
-        }
-
-        return 0;
-    }
-
     internal static (int index, ToolData toolData) FindBestTool(Tool tool)
     {
-        if (tool == Tool.WateringCan)
+        var inventory = Player.Instance.PlayerInventory;
+        var candidates = ReadOnlyDictionary(tool);
+        var best = -1;
+        ToolData selected = null;
+        var filled = false;
+        for (var index = 0; index < inventory._actionBarIcons.Count && index < inventory.Items.Count; index++)
         {
-            WateringCanIndex = -1;
-        }
+            var item = inventory.Items[index].item;
+            if (item == null || !candidates.ContainsKey(item.ID())) continue;
 
-        var toolDict = ReadOnlyDictionary(tool);
-
-        foreach (var toolEntry in toolDict.OrderByDescending(a => a.Key))
-        {
-            foreach (var item in Player.Instance.PlayerInventory._actionBarIcons.Where(a => a.ItemImage is not null))
+            // ItemIcon.Initialize already requests ItemData. Wait for its matching callback.
+            var icon = inventory._actionBarIcons[index].ItemImage;
+            if (!icon || !icon.itemData || icon.itemData.id != item.ID())
             {
-                var toolData = Utils.GetItemData(item.ItemImage.item.ID()) as ToolData;
-                if (toolData == null || toolData.id != toolEntry.Key || !Utils.CanUse(toolData))
-                    continue;
-
-                if (tool == Tool.WateringCan)
-                {
-                    if (item.ItemImage.item is WateringCanItem {WaterAmount: <= 0})
-                    {
-                        Plugin.DebugLog($"Found a {toolEntry.Value} but it's empty!");
-                        continue;
-                    }
-
-                    WateringCanIndex = item.ItemImage.slotIndex;
-                    Plugin.DebugLog($"Found a {toolEntry.Value} with water. Setting as best tool.");
-                    return (item.ItemImage.slotIndex, toolData);
-                }
-
-                Plugin.DebugLog($"Found a suitable {toolEntry.Value}. Setting as best tool.");
-                return (item.ItemImage.slotIndex, toolData);
+                WaitingForData = true;
+                continue;
             }
+            if (icon.itemData is not ToolData data || !Utils.CanUse(data)) continue;
+            if (tool == Tool.Scythe && data.id is >= 21810 and <= 21813 &&
+                (!data.useItem || !data.useItem.TryGetComponent<DamageSource>(out var damage) || damage._hitType != HitType.Scythe)) continue;
+            if (tool == Tool.WateringCan && (item is not WateringCanItem || data is not WateringCanData)) continue;
+            var hasWater = item is WateringCanItem { WaterAmount: > 0 };
+            // A filled can outranks an empty one regardless of tier.
+            if (selected && (filled != hasWater ? filled : selected.id >= data.id)) continue;
+            best = index;
+            selected = data;
+            filled = hasWater;
         }
 
         if (tool == Tool.WateringCan)
         {
-            Plugin.DebugLog("No filled watering cans found. Searching for the best empty one.");
-            foreach (var toolEntry in toolDict.OrderByDescending(a => a.Key))
-            {
-                foreach (var item in Player.Instance.PlayerInventory._actionBarIcons.Where(a => a.ItemImage is not null))
-                {
-                    var toolData = Utils.GetItemData(item.ItemImage.item.ID()) as ToolData;
-                    if (toolData == null || toolData.id != toolEntry.Key || !Utils.CanUse(toolData))
-                        continue;
-
-                    WateringCanIndex = item.ItemImage.slotIndex;
-                    return (item.ItemImage.slotIndex, toolData);
-                }
-            }
+            WateringCanIndex = best;
         }
-
-        Plugin.DebugLog("No suitable tool found on action bar!");
-        return (-1, null);
+        return (best, selected);
     }
 
     private static ReadOnlyDictionary<int, string> ReadOnlyDictionary(Tool tool)
@@ -380,7 +402,10 @@ public static class Tools
     {
         if (toolIndex != -1)
         {
-            Utils.SetActionBar(toolIndex);
+            if (ShouldAllowSwitch())
+            {
+                Player.Instance.PlayerInventory.SetActionBarSlot(toolIndex);
+            }
         }
         else
         {
@@ -397,6 +422,7 @@ public static class Tools
         ToolAction(Tool.FishingRod, TileHasWater(Plugin.FishingRodWaterDetectionDistance.Value), Plugin.EnableAutoFishingRod.Value, NoFishingRodOnActionBar);
         ToolAction(Tool.Hoe, TileManager.Instance.IsHoeable(new Vector2Int((int) Player.Instance.ExactGraphicsPosition.x, (int) Player.Instance.ExactGraphicsPosition.y)), Plugin.EnableAutoHoe.Value, NoHoeOnActionBar);
 
+        if (!Plugin.EnableAutoWateringCan.Value) return;
         FindBestTool(Tool.WateringCan);
         ToolAction(Tool.WateringCan, !WateringCanHasWater(true) && WateringCanOverWater(), Plugin.EnableAutoWateringCan.Value, NoWateringCanOnActionBar);
         ToolAction(Tool.WateringCan, WaterSlime != null || Crop is not null && Crop._seedItem != null && (!Crop.data.watered || Crop.data.onFire), Plugin.EnableAutoWateringCan.Value, NoWateringCanOnActionBar, () => WateringCanHasWater());
@@ -404,24 +430,23 @@ public static class Tools
 
     internal static void UpdateColliders(Collider2D collider)
     {
-        Rock = collider.GetComponent<Rock>();
-        Tree = collider.GetComponent<Tree>();
-        Crop = collider.GetComponent<Crop>();
-        Wood = collider.GetComponent<Wood>();
-        Plant = collider.GetComponent<Plant>();
-        WaterSlime = collider.GetComponent<WaterSlime>();
+        T Find<T>() where T : Component
+        {
+            var value = collider.GetComponent<T>();
+            return value || !collider.attachedRigidbody ? value : collider.attachedRigidbody.GetComponent<T>();
+        }
+
+        Rock = Find<Rock>();
+        Tree = Find<Tree>();
+        Crop = Find<Crop>();
+        Wood = Find<Wood>();
+        Plant = Find<Plant>();
+        WaterSlime = Find<WaterSlime>();
     }
 
     internal static bool EnableToolSwaps(PlayerInteractions __instance, Collider2D collider)
     {
-        Plugin.DebugLog("EnableToolSwaps called.");
-
-        if (!ShouldAllowSwitch()) return false;
-
-        var isValid = __instance != null && collider != null && SceneSettingsManager.Instance != null && TileManager.Instance != null && !Player.Instance.InCombat;
-
-        Plugin.DebugLog($"Validity check: {isValid}. Returning {isValid}.");
-        return isValid;
+        return __instance && __instance.isActiveAndEnabled && collider && ShouldAllowSwitch() && __instance == Player.Instance.Interactions;
     }
 
     private static bool TileHasWater(int magnitude = 10)
@@ -447,14 +472,11 @@ public static class Tools
             return false;
         }
 
-        var icons = Player.Instance.PlayerInventory._actionBarIcons;
-        if (WateringCanIndex < 0 || WateringCanIndex >= icons.Count) return false;
-
-        var icon = icons[WateringCanIndex];
-        if (icon?.ItemImage?.item is not WateringCanItem wc) return false;
-
-        var wcData = Utils.GetItemData(wc.id) as WateringCanData;
-        if (wcData == null || wcData.waterCapacity <= 0) return false;
+        var inventory = Player.Instance.PlayerInventory;
+        if (WateringCanIndex >= inventory._actionBarIcons.Count || WateringCanIndex >= inventory.Items.Count) return false;
+        if (inventory.Items[WateringCanIndex].item is not WateringCanItem wc) return false;
+        var icon = inventory._actionBarIcons[WateringCanIndex].ItemImage;
+        if (!icon || icon.itemData is not WateringCanData wcData || wcData.id != wc.id || wcData.waterCapacity <= 0) return false;
 
         var currentPercent = (float) wc.WaterAmount / wcData.waterCapacity * 100;
         if (refill && currentPercent <= Plugin.WateringCanFillThreshold.Value)
@@ -493,7 +515,10 @@ public static class Tools
         }
         else
         {
-            Utils.Notify(NoSuitableToolFoundOnActionBar, 0, true);
+            if (!WaitingForData)
+            {
+                Utils.Notify(NoSuitableToolFoundOnActionBar, 0, true);
+            }
         }
     }
 
