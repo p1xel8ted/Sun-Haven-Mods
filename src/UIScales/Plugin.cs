@@ -13,7 +13,7 @@ public class Plugin : BaseUnityPlugin
     internal static WriteOnce<float> OriginalPortraitPosition { get; } = new();
     internal static ConfigEntry<float> PortraitScale { get; private set; }
     internal static ConfigEntry<float> PortraitHorizontalPosition { get; private set; }
-    private static ConfigEntry<bool> ZoomAdjustments { get; set; }
+    internal static ConfigEntry<bool> ZoomAdjustments { get; set; }
     internal static ConfigEntry<float> MainHudScale { get; private set; }
     internal static ConfigEntry<float> ZoomLevel { get; private set; }
     internal static ConfigEntry<bool> Notifications { get; private set; }
@@ -47,6 +47,7 @@ public class Plugin : BaseUnityPlugin
         SceneManager.sceneLoaded += SceneManagerOnSceneLoaded;
         LOG = Logger;
         InitConfig();
+        Cutscene.OnCutsceneStateChanged += OnCutsceneStateChanged;
         Harmony.CreateAndPatchAll(Assembly.GetExecutingAssembly(), PluginGuid);
         Shared.ModLogging.Init(Config, Logger);
     }
@@ -122,14 +123,21 @@ public class Plugin : BaseUnityPlugin
         ZoomAdjustments = Config.Bind("05. Zoom Settings", "Enable Zoom Adjustments", true, new ConfigDescription("Allow modifications to the zoom level.", null, new ConfigurationManagerAttributes { Order = 987 }));
 
         ZoomLevel = Config.Bind<float>("05. Zoom Settings", "Zoom Level", 2, new ConfigDescription("Adjust the zoom level while in game.", new AcceptableValueRange<float>(0.5f, 10f), new ConfigurationManagerAttributes { Order = 986 }));
+        ZoomLevel.Value = Patches.RoundZoom(ZoomLevel.Value);
+        ZoomAdjustments.SettingChanged += (_, _) => Patches.RefreshZoom();
         ZoomLevel.SettingChanged += (_, _) =>
         {
-            if (!ZoomAdjustments.Value) return;
-            
-            //0.25 increments
-            ZoomLevel.Value = Mathf.Round(ZoomLevel.Value * 4) / 4;
+            var rounded = Patches.RoundZoom(ZoomLevel.Value);
+            if (ZoomLevel.Value != rounded)
+            {
+                ZoomLevel.Value = rounded;
+                return;
+            }
 
-            Patches.ExtSetZoomSlider(ZoomLevel.Value);
+            if (ZoomAdjustments.Value)
+            {
+                Patches.RefreshZoom();
+            }
         };
 
         ZoomKeyboardShortcutIncrease = Config.Bind("05. Zoom Settings", "Zoom Level Increase", new KeyboardShortcut(KeyCode.Keypad8), new ConfigDescription("Keybind to increase the zoom level.", null, new ConfigurationManagerAttributes { Order = 985 }));
@@ -170,8 +178,17 @@ public class Plugin : BaseUnityPlugin
         targetTransform.position = initialPosition + positionAdjustment;
     }
 
+    private static void OnCutsceneStateChanged(bool active)
+    {
+        if (!active && ZoomAdjustments.Value)
+        {
+            Patches.ApplyZoom();
+        }
+    }
+
     private void OnDestroy()
     {
+        Cutscene.OnCutsceneStateChanged -= OnCutsceneStateChanged;
         OnDisable();
     }
 
@@ -200,6 +217,6 @@ public class Plugin : BaseUnityPlugin
             scaler.enabled = false;
         }
         
-        Patches.AllCanvasScalers.AddRange(Resources.FindObjectsOfTypeAll<CanvasScaler>());
+        Patches.RefreshScalers();
     }
 }

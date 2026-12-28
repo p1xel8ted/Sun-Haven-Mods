@@ -4,15 +4,19 @@
 public static class Patches
 {
     private static readonly string[] SkipCanvasScalers = ["sinai", "UI_Loading", "UI_SplashScreen"];
-    private static Slider SliderInstance { get; set; }
-    private static TextMeshProUGUI TextInstance { get; set; }
+    private static readonly HashSet<CanvasScaler> AllCanvasScalers = [];
+    private static readonly HashSet<PlayerSettings> SettingsPanels = [];
 
-
-    internal static readonly List<CanvasScaler> AllCanvasScalers = [];
+    internal static void RefreshScalers()
+    {
+        AllCanvasScalers.RemoveWhere(scaler => !scaler);
+        AllCanvasScalers.UnionWith(Resources.FindObjectsOfTypeAll<CanvasScaler>());
+        SettingsPanels.RemoveWhere(panel => !panel);
+    }
 
     [HarmonyPostfix]
     [HarmonyPatch(typeof(CanvasScaler), nameof(CanvasScaler.OnEnable))]
-    public static void CanvasScaler_OnEnable(ref CanvasScaler __instance)
+    public static void CanvasScaler_OnEnable(CanvasScaler __instance)
     {
         if (SkipScaler(__instance)) return;
 
@@ -40,7 +44,7 @@ public static class Patches
     [HarmonyPatch(typeof(AdaptiveUIScale), nameof(AdaptiveUIScale.Awake))]
     [HarmonyPatch(typeof(UIScaler), nameof(UIScaler.Awake))]
     [HarmonyPatch(typeof(CanvasScalerAdjustment), nameof(CanvasScalerAdjustment.Start))]
-    public static void AdaptiveUIScale_Awake(ref MonoBehaviour __instance)
+    public static void AdaptiveUIScale_Awake(MonoBehaviour __instance)
     {
         __instance.enabled = false;
     }
@@ -94,7 +98,7 @@ public static class Patches
 
     internal static void UpdateAllScalers()
     {
-        AllCanvasScalers.RemoveAll(a => !a);
+        AllCanvasScalers.RemoveWhere(a => !a);
         
         foreach (var scaler in AllCanvasScalers)
         {
@@ -102,117 +106,92 @@ public static class Patches
         }
     }
 
-    [HarmonyPrefix]
-    [HarmonyPatch(typeof(Player), nameof(Player.SetZoom))]
-    public static void Player_SetZoom_Prefix(ref float zoomLevel, ref bool immediate)
-    {
-        zoomLevel = Plugin.ZoomLevel.Value;
-    }
-
     [HarmonyPostfix]
     [HarmonyPatch(typeof(Player), nameof(Player.ResetPlayerCamera), [])]
-    public static void Player_ResetPlayerCamera()
-    {
-        Player.Instance.OverrideCameraZoomLevel = false;
-        Player.Instance.SetZoom(Plugin.ZoomLevel.Value, true);
-    }
-
-    [HarmonyPostfix]
     [HarmonyPatch(typeof(Player), nameof(Player.InitializeAsOwner))]
-    public static void Player_Awake(ref Player __instance)
+    public static void RestoreZoom(Player __instance)
     {
-        Player.Instance.OverrideCameraZoomLevel = false;
-        Player.Instance.SetZoom(Plugin.ZoomLevel.Value, true);
-        AllCanvasScalers.AddRange(Resources.FindObjectsOfTypeAll<CanvasScaler>());
+        if (Plugin.ZoomAdjustments.Value && __instance == Player.Instance)
+        {
+            ApplyZoom();
+        }
     }
 
-    internal static void ExtSetZoomSlider(float value)
+    internal static void ApplyZoom()
     {
-        if (SliderInstance)
-        {
-            SliderInstance.Set(value, false);
-        }
-
-        if (TextInstance)
-        {
-            TextInstance.SetText($"{value.ToString(CultureInfo.InvariantCulture)}x");
-        }
-
-        if (!Player.Instance) return;
-
-        Player.Instance.OverrideCameraZoomLevel = false;
-        Player.Instance.SetZoom(value, true);
+        var player = Player.Instance;
+        if (!player || !player.IsOwner || !player._playerCamera || Cutscene.Active) return;
+        player.SetZoom(Plugin.ZoomAdjustments.Value ? Plugin.ZoomLevel.Value : Settings.Zoom, true);
     }
 
-    private static void SetupZoomSlider(Slider slider, TextMeshProUGUI text)
+    internal static void RefreshZoom()
     {
-        SliderInstance = slider;
-        TextInstance = text;
+        SettingsPanels.RemoveWhere(panel => !panel);
+        foreach (var panel in SettingsPanels)
+        {
+            UpdateSlider(panel);
+        }
+        ApplyZoom();
+    }
 
+    internal static float RoundZoom(float value) => (float)Math.Round(value * 4f) / 4f;
+
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(PlayerSettings), nameof(PlayerSettings.SetZoomLevel))]
+    public static bool SetZoomLevel(float value)
+    {
+        if (!Plugin.ZoomAdjustments.Value) return true;
+
+        var zoom = RoundZoom(value);
+        if (Plugin.ZoomLevel.Value == zoom)
+        {
+            RefreshZoom();
+        }
+        else
+        {
+            Plugin.ZoomLevel.Value = zoom;
+        }
+        return false;
+    }
+
+    private static void UpdateSlider(PlayerSettings panel)
+    {
+        var slider = panel.zoomSlider;
+        if (!slider || !panel.zoomTMP) return;
+
+        // Changing a bound can fire SetZoomLevel before the player exists.
+        var enabled = Plugin.ZoomAdjustments.Value;
+        var value = enabled ? Plugin.ZoomLevel.Value : Settings.Zoom;
+        var listeners = slider.onValueChanged;
         slider.onValueChanged = new Slider.SliderEvent();
-        slider.wholeNumbers = false;
-        slider.minValue = 0.5f;
-        slider.maxValue = 10f;
-
-        slider.onValueChanged.RemoveAllListeners();
-        slider.onValueChanged.AddListener(value =>
+        try
         {
-            value = Mathf.Round(value * 4) / 4;
-            Plugin.ZoomLevel.Value = value;
-            slider.Set(value, false);
-            text.SetText($"{value.ToString(CultureInfo.InvariantCulture)}x");
-            Player.Instance.OverrideCameraZoomLevel = false;
-            Player.Instance.SetZoom(value, true);
-        });
-
-        slider.value = Plugin.ZoomLevel.Value;
-        slider.Set(Plugin.ZoomLevel.Value, false);
-    }
-
-    [HarmonyPostfix]
-    [HarmonyPatch(typeof(MainMenuController), nameof(MainMenuController.PopupPanel))]
-    public static void MainMenuController_PopupPanel(MainMenuController __instance, string childPanelName)
-    {
-        if (!childPanelName.StartsWith("Settings", StringComparison.OrdinalIgnoreCase)) return;
-        if (__instance.settings == null) return;
-
-        var slider = __instance.settings.zoomSlider;
-        var text = __instance.settings.zoomTMP;
-        if (slider && text)
+            slider.minValue = enabled ? 0.5f : 0f;
+            slider.maxValue = enabled ? 10f : 1f;
+            slider.SetValueWithoutNotify(enabled ? value : Mathf.InverseLerp(4f, 2f, value));
+            panel.zoomTMP.text = $"{value.ToString(CultureInfo.InvariantCulture)}x";
+        }
+        finally
         {
-            SetupZoomSlider(slider, text);
+            slider.onValueChanged = listeners;
         }
     }
 
     [HarmonyPostfix]
-    [HarmonyPatch(typeof(Slider), nameof(Slider.ClampValue))]
-    public static void Slider_ClampValue(Slider __instance, float input, ref float __result)
+    [HarmonyPatch(typeof(PlayerSettings), nameof(PlayerSettings.SetupUI))]
+    public static void PlayerSettings_SetupUI(PlayerSettings __instance)
     {
-        if (__instance.name == "ZoomSlider")
+        SettingsPanels.Add(__instance);
+        if (Plugin.ZoomAdjustments.Value)
         {
-            __result = Mathf.Round(input * 4) / 4;
+            UpdateSlider(__instance);
         }
-    }
-
-    [HarmonyPostfix]
-    [HarmonyPatch(typeof(PlayerSettings), nameof(PlayerSettings.GetCanvasAdjustments))]
-    public static void PlayerSettings_GetCanvasAdjustments(PlayerSettings __instance)
-    {
-        var slider = __instance.zoomSlider;
-        var text = __instance.zoomTMP;
-        if (slider && text)
-        {
-            SetupZoomSlider(slider, text);
-        }
-
         if (__instance.uiScaleSlider)
         {
             __instance.uiScaleSlider.transform.parent.transform.parent.gameObject.SetActive(false);
         }
     }
 
-    // NOTE: LoadBust is now a coroutine (IEnumerator) with 4 bool parameters
-    // The scaling/positioning is now handled in LateUpdate which runs every frame
     [HarmonyPostfix]
     [HarmonyPatch(typeof(DialogueController), nameof(DialogueController.LoadBust))]
     public static void DialogueController_LoadBust(ref DialogueController __instance, bool isMarriageBust, bool isSwimsuitBust, bool isHalloweenBust, bool isWitherballBust)
