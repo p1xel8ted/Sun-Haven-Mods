@@ -36,8 +36,11 @@ public static class Patches
         if (!Plugin.ModifyBubbleSpell.Value) return;
         var fishingSkill = GameSave.Fishing.GetNodeAmount(Const.Fishing7A);
         MaxFishCount = GetBubbleSpellCap();
-        Plugin.LOG.LogInfo(
-            $"BubbleSkillLevel: {fishingSkill}/3, Max fish count: {MaxFishCount}.");
+        if (Plugin.Debug.Value)
+        {
+            Plugin.LOG.LogInfo(
+                $"BubbleSkillLevel: {fishingSkill}/3, Max fish count: {MaxFishCount}.");
+        }
     }
 
     [HarmonyPrefix]
@@ -45,7 +48,7 @@ public static class Patches
     public static void Tooltip_SetText(ref string name, ref string description, int lineHeight = 100)
     {
         if (!Plugin.ModifyBubbleSpell.Value) return;
-        if (name.Contains(Const.BubbleNet))
+        if (name?.Contains(Const.BubbleNet) == true)
         {
             var low = Plugin.IncreaseBubbleSpellCap.Value ? 8 : 6;
             var medium = Plugin.IncreaseBubbleSpellCap.Value ? 10 : 8;
@@ -108,20 +111,29 @@ public static class Patches
     }
 
     [HarmonyPrefix]
-    [HarmonyPatch(typeof(Bobber), nameof(Bobber.GenerateWinArea))]
-    private static void Bobber_GenerateWinArea(ref FishingMiniGame miniGame)
+    [HarmonyPatch(typeof(Bobber), nameof(Bobber.StartMiniGame), typeof(FishingMiniGame))]
+    private static void Bobber_StartMiniGame(ref FishingMiniGame miniGame)
     {
-        if (Plugin.ModifyMiniGameWinAreaMultiplier.Value)
-        {
-            miniGame.winAreaSize = Math.Min(1f, miniGame.winAreaSize * Plugin.MiniGameWinAreaMultiplier.Value);
-            miniGame.sweetSpots[0].sweetSpotSize = Math.Min(1f,
-                miniGame.sweetSpots[0].sweetSpotSize * Plugin.MiniGameWinAreaMultiplier.Value);
-        }
+        if (!Plugin.ModifyMiniGameWinAreaMultiplier.Value && !Plugin.ModifyMiniGameSpeed.Value) return;
+        var multiplier = Plugin.ModifyMiniGameWinAreaMultiplier.Value ? Plugin.MiniGameWinAreaMultiplier.Value : 1f;
+        var maxSpeed = Plugin.ModifyMiniGameSpeed.Value ? Plugin.MiniGameMaxSpeed.Value : float.MaxValue;
+        miniGame = AdjustMiniGame(miniGame, multiplier, maxSpeed);
+    }
 
-        if (Plugin.ModifyMiniGameSpeed.Value)
+    internal static FishingMiniGame AdjustMiniGame(FishingMiniGame source, float multiplier, float maxSpeed)
+    {
+        // FishData reuses these objects for subsequent catches.
+        return new FishingMiniGame
         {
-            miniGame.barMovementSpeed = Math.Min(Plugin.MiniGameMaxSpeed.Value, miniGame.barMovementSpeed);
-        }
+            winAreaLocation = source.winAreaLocation,
+            winAreaSize = Math.Min(1f, source.winAreaSize * multiplier),
+            barMovementSpeed = Math.Min(maxSpeed, source.barMovementSpeed),
+            sweetSpots = source.sweetSpots?.Select(spot => new SweetSpot
+            {
+                sweetSpotOffset = spot.sweetSpotOffset,
+                sweetSpotSize = Math.Min(1f, spot.sweetSpotSize * multiplier)
+            }).ToList() ?? []
+        };
     }
 
     [HarmonyPostfix]
@@ -143,19 +155,17 @@ public static class Patches
             FishSpawnManager.Instance.spawnLimit = Plugin.FishSpawnLimit.Value;
         }
 
+        if (!Plugin.Debug.Value) return;
         foreach (var itemData in FishingRod.fishingMuseumItems)
         {
-            ItemData item = null;
-            Database.GetData(itemData, delegate(ItemData data)
+            Database.GetData(itemData, (ItemData item) =>
             {
-                item = data;
+                if (!item || GameSave.CurrentCharacter?.Encylopdeia == null) return;
+                var caught = GameSave.CurrentCharacter.Encylopdeia.ContainsKey((short)item.id);
+                Plugin.LOG.LogInfo($"Fishing Museum Items: {item.name} - Caught?: {caught}");
             }, () => Plugin.LOG.LogError($"Failed to get item data for {itemData}"));
-            if (!item) continue;
-            var caught = !GameSave.CurrentCharacter.Encylopdeia.ContainsKey((short) item.id);
-            Plugin.LOG.LogInfo($"Fishing Museum Items: {item.name} - Caught?: {caught}");
         }
     }
-
 
     [HarmonyPostfix]
     [HarmonyPatch(typeof(FishingRod), nameof(FishingRod.HasFish), typeof(Fish))]
@@ -193,18 +203,21 @@ public static class Patches
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(DialogueController), nameof(DialogueController.PushDialogue))]
-    public static bool PushDialogue(ref DialogueController __instance, ref DialogueNode dialogue,
-        ref UnityAction onComplete, ref bool animateOnComplete, ref bool ignoreDialogueOnGoing)
+    public static bool PushDialogue(UnityAction onComplete)
     {
-        if (!Player.Instance.IsFishing || !Plugin.DisableCaughtFishWindow.Value) return true;
+        if (!Plugin.DisableCaughtFishWindow.Value || !Player.Instance || onComplete == null) return true;
 
-        if (Plugin.Debug.Value)
-        {
-            Plugin.LOG.LogInfo("Player is fishing, skipping catch dialogue.");
-        }
+        // Both pickup callbacks are generated inside CatchFishWithDialogue.
+        if (!IsCatchCallback(onComplete.Method)) return true;
 
-        onComplete?.Invoke();
+        onComplete();
         return false;
+    }
+
+    internal static bool IsCatchCallback(MethodInfo callback)
+    {
+        return callback.DeclaringType?.DeclaringType == typeof(FishingRod) &&
+               callback.Name.StartsWith($"<{nameof(FishingRod.CatchFishWithDialogue)}>", StringComparison.Ordinal);
     }
 
     [HarmonyPrefix]
@@ -239,55 +252,30 @@ public static class Patches
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(FishingRod), nameof(FishingRod.UseDown1))]
-    public static bool FishingRod_UseDown1(ref FishingRod __instance)
+    public static bool FishingRod_UseDown1(FishingRod __instance)
     {
-        if (!Plugin.SkipFishingMiniGame.Value) return true;
-        if (!__instance.player.IsOwner || !__instance._canUseFishingRod || __instance.Reeling)
-        {
-            return true;
-        }
+        if (!Plugin.SkipFishingMiniGame.Value || !__instance.player.IsOwner || !__instance._canUseFishingRod ||
+            __instance.Reeling || !__instance._fishing || !__instance.ReadyForFish || !__instance.CurrentFish ||
+            __instance._bobber.MiniGameInProgress) return true;
 
-        if (__instance._fishing)
-        {
-            if (__instance.ReadyForFish)
-            {
-                if (!__instance._bobber.MiniGameInProgress)
-                {
-                    __instance.wonMiniGame = true;
-                    __instance._frameRate = 8f;
-                    __instance.ReadyForFish = false;
-                    __instance.Reeling = true;
-                    __instance._fishing = !__instance._fishing;
-                    __instance._swingAnimation =
-                        (__instance._fishing ? SwingAnimation.VerticalSlash : SwingAnimation.Pull);
-                    var rod = __instance;
-
-                    DOVirtual.DelayedCall(
-                        Plugin.InstantAutoReel.Value ? 0 : __instance.ActionDelay / __instance.AttackSpeed(), delegate
-                        {
-                            rod.Action(rod.pos);
-                            rod.SendFishingState(3);
-                            rod.CancelFishingAnimation();
-                            rod._canUseFishingRod = true;
-
-                            // Reset animation state that would normally be handled by
-                            // Attack() -> AttackAnimationRoutine -> FinishAttackAnimation()
-                            // Without this, the player can get stuck in a forward-facing pose
-                            rod.player.overrideFacingDirection = false;
-                            rod._attacking = false;
-                            rod._canAttack = true;
-                            rod.player.moveSpeedMultipliers.Remove(rod.speedFloatRef);
-                            rod.player.jumpMultipliers.Remove(rod.jumpFloatRef);
-                        }, false);
-
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        if (!__instance.Attack(__instance.GetOffset(), ignoreCanAttack: true)) return false;
+        __instance.CurrentFish.StartMinigame();
+        __instance.wonMiniGame = true;
+        __instance.hitSweetSpot = 0f;
+        __instance.ReelInFish();
+        return false;
     }
 
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(FishingRod), nameof(FishingRod.ActionDelay), MethodType.Getter)]
+    public static void FishingRod_ActionDelay(FishingRod __instance, ref float __result)
+    {
+        if (Plugin.SkipFishingMiniGame.Value && Plugin.InstantAutoReel.Value &&
+            __instance.Reeling && __instance.wonMiniGame && __instance.player.IsOwner)
+        {
+            __result = 0f;
+        }
+    }
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(Bobber), nameof(Bobber.Bite))]
@@ -299,7 +287,7 @@ public static class Patches
 
     [HarmonyPostfix]
     [HarmonyPatch(typeof(Fish), nameof(Fish.BiteRoutine))]
-    private static void Food_BiteRoutine(ref IEnumerator __result)
+    private static void Fish_BiteRoutine(ref IEnumerator __result)
     {
         if (Plugin.NibblingBehaviour.Value) return;
         __result = CustomBiteRoutine(__result);
@@ -314,7 +302,6 @@ public static class Patches
             {
                 yield return current;
             }
-            //Plugin.LOG.LogWarning($"Skipped {current}");
         }
     }
 

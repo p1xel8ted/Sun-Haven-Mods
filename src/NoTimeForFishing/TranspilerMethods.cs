@@ -15,34 +15,9 @@ public static class TranspilerMethods
         return newChance;
     }
     
-    public static float GetPathMoveSpeed(float defaultSpeed, Collider2D collider, Bobber bobber)
+    internal static float GetPathMoveSpeed(float defaultSpeed)
     {
-        const float baseMoveSpeed = 1.25f;
-        var newSpeed = baseMoveSpeed;
-
-        var message = $"\nOriginal base path move speed: {baseMoveSpeed}";
-
-        message += $"\nPassed in default path move speed: {defaultSpeed}";
-
-        if (Plugin.DoubleBaseFishSwimSpeed.Value)
-        {
-            newSpeed = baseMoveSpeed * 2f;
-            message += $"\nNew base path move speed: {newSpeed}";
-        }
-
-        if (SingletonBehaviour<GameSave>.Instance.CurrentSave.characterData.Professions[ProfessionType.Fishing]
-            .GetNode("Fishing1b"))
-        {
-            newSpeed *= 1.3f;
-            message += $"\nNew base path move speed (talented): {newSpeed}";
-        }
-
-        if (Plugin.Debug.Value)
-        {
-            Plugin.LOG.LogWarning(message);
-        }
-
-        return newSpeed;
+        return Plugin.DoubleBaseFishSwimSpeed.Value ? defaultSpeed * 2f : defaultSpeed;
     }
 
     internal static bool ModifyNibbleChance(float chance)
