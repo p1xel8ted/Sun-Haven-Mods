@@ -120,14 +120,54 @@ public static class Patches
             return;
         }
 
-        var saves = SingletonBehaviour<GameSave>.Instance.Saves.OrderByDescending(save => save.worldData.saveTime).ToList();
-        var lastModifiedSave = saves.FirstOrDefault();
-        if (lastModifiedSave != null)
-        {
-            __instance.PlayGame(lastModifiedSave.characterData.characterIndex);
-        }
+        PlayLatestSave(__instance);
     }
 
+    private static void PlayLatestSave(MainMenuController menu)
+    {
+        var index = LatestSaveIndex();
+        if (index < 0)
+        {
+            Plugin.LOG.LogWarning("No save file available to continue.");
+            return;
+        }
+
+        // LoadCharacter otherwise continues with a cached header when a full read fails.
+        var saves = SingletonBehaviour<GameSave>.Instance.Saves;
+        var fullSave = SaveLoadingSystem.LoadFullSaveFile(saves[index].fileName);
+        if (fullSave?.characterData == null || fullSave.worldData == null || !fullSave.isFullSave)
+        {
+            Plugin.LOG.LogWarning("Unable to read the latest save. Staying at the menu.");
+            return;
+        }
+
+        saves[index] = fullSave;
+        menu.SetSinglePlayer();
+        menu.PlayGame(index);
+    }
+
+    private static int LatestSaveIndex()
+    {
+        var directory = Path.Combine(Application.persistentDataPath, GameSave.characterFolder);
+        return FindLatestSave(directory, SingletonBehaviour<GameSave>.Instance.Saves.Select(save => save?.fileName).ToArray());
+    }
+
+    internal static int FindLatestSave(string directory, string[] names)
+    {
+        var latest = DateTime.MinValue;
+        var index = -1;
+        for (var i = 0; i < names.Length; i++)
+        {
+            var name = names[i];
+            if (string.IsNullOrWhiteSpace(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) continue;
+            var file = new FileInfo(Path.Combine(directory, name));
+            if (!file.Exists || file.LastWriteTimeUtc <= latest) continue;
+            latest = file.LastWriteTimeUtc;
+            index = i;
+        }
+
+        return index;
+    }
 
     [HarmonyPostfix]
     [HarmonyPatch(typeof(ScrollRect), nameof(ScrollRect.OnEnable))]
@@ -217,7 +257,8 @@ public static class Patches
     {
         if (Player.Instance == null || Player.Instance.PlayerInventory == null) return;
 
-        var moneyInfo = Player.Instance.PlayerInventory._panels.Find(a => a.name == "Items")?.Find("Money");
+        var items = Player.Instance.PlayerInventory._panels.Find(a => a.name == "Items");
+        var moneyInfo = items?.Find("UtilityButtons/Money") ?? items?.Find("Money");
         if (moneyInfo)
         {
             moneyInfo.gameObject.SetActive(true);
@@ -243,7 +284,7 @@ public static class Patches
             return;
         }
 
-        var exitButton = Player.Instance.PlayerInventory._panels.Find(a => a.name == "Items").parent.Find("ExitButton");
+        var exitButton = items?.parent.Find("ExitButton");
     
         if (!exitButton || QuitToDesktopButton) return;
 
@@ -487,21 +528,14 @@ public static class Patches
 
         if (ContinueButton) return;
 
-        var savesDirectory = Path.Combine(Application.persistentDataPath, "Saves");
-
         var playButtonParent = mmc.PCHomeMenu.transform.Find("PlayButtons");
 
         if (playButtonParent)
         {
             var playButton = playButtonParent.Find("PlayButton");
 
-            var lastModifiedSave = SingletonBehaviour<GameSave>.Instance.Saves
-                .OrderByDescending(save => File.GetLastWriteTime(Path.Combine(savesDirectory, save.fileName)))
-                .FirstOrDefault();
-
-            if (lastModifiedSave != null && playButton)
+            if (playButton && LatestSaveIndex() >= 0)
             {
-                var characterIndex = SingletonBehaviour<GameSave>.Instance.Saves.IndexOf(lastModifiedSave);
                 var menuRect = playButtonParent.GetComponent<RectTransform>();
                 menuRect.sizeDelta = new Vector2(menuRect.sizeDelta.x, 310);
 
@@ -512,7 +546,10 @@ public static class Patches
 
                 Object.Destroy(ContinueButton.transform.GetChild(0)?.gameObject.GetComponent<Localize>());
 
-                ContinueButton.GetComponent<Button>().onClick.AddListener(delegate { mmc.PlayGame(characterIndex); });
+                // The cloned Play button has a persistent callback that opens the mode menu.
+                var button = ContinueButton.GetComponent<Button>();
+                button.onClick = new Button.ButtonClickedEvent();
+                button.onClick.AddListener(() => PlayLatestSave(mmc));
             }
         }
     }
